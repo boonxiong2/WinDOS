@@ -16,7 +16,9 @@ extern int g_mmx, g_mmy;
    发 EOI(0x60) 告诉 PIC 中断处理完
    注意：这里不再读鼠标——鼠标归 isr2c 独占（之前 isr20 也读 0x60
    和 isr2c 抢数据导致光标乱飞） */
-extern "C" void isr20_handler() { static int c20=0; if(!c20){out8(0x3F8,'2');out8(0x3F8,'0');out8(0x3F8,':');out8(0x3F8,'\n');c20=1;} extern volatile u32 g_ticks; g_ticks++; out8(0x20,0x60); }
+extern "C" volatile u32 user_marker;
+extern "C" void isr20_handler() { static int c20=0; static int um_rep=0;
+    if (!um_rep && user_marker) { um_rep=1; char b[48]; ksprintf(b, "[KERNEL/USER] ISR sees um=%x (user code ran)\n", (u32)user_marker); out_file_str(b); } if(!c20){out8(0x3F8,'2');out8(0x3F8,'0');out8(0x3F8,':');out8(0x3F8,'\n');c20=1;} extern volatile u32 g_ticks; g_ticks++; out8(0x20,0x60); }
 volatile u32 _isr21_fires = 0;
 /* 键盘中断（IRQ1）：
    读 0x64 状态：bit5=0 才是键盘数据（bit5=1 是鼠标数据——留给 isr2c）

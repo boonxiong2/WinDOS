@@ -1,5 +1,8 @@
 /* sys/gdt.h — 64-bit GDT + TSS (Ring 1 user mode!) */
 #pragma once
+#include "../drivers/pid.h"
+#include "stdio.h"       /* ksprintf（jump_user 的调试日志）*/
+#include "serial.h"   /* pid_alloc：给 Ring3 程序分配真 pid */
 #include "../boot/types.h"
 
 /* GDT layout matches SYSRET synthetic segments (NanOS convention):
@@ -76,6 +79,38 @@ static void tss_set_rsp1(u64 rsp1) {
    verified with a clean multiboot kernel: sysret works, iretq doesn't).
    STAR user base 0x18 → sysret CS=0x2B (gdt[5]), SS=0x23 (gdt[4]).
    DS/ES must be loaded by user code itself (Ring3 can load DPL3 seg). */
+/* ── 进用户态 / 从用户态被终止回来 ──
+   关键：进用户态时把 TSS.RSP0 换成独立 ISR 栈，否则定时器中断帧会从内核栈顶
+   往下压，踩掉这里保存的 jump_user 栈帧 → user_kill 的 ret 回到垃圾地址。 */
+extern u64 g_user_kern_rsp;
+extern volatile int g_in_user;
+extern volatile int g_kill_user;
+extern u32 g_user_pid;
+
+static inline u64 tss_get_rsp0(void) { return *(u64*)(tss + 4); }
+
+/* 入口保存 rsp（借 ret 返回调用者）；然后设置用户栈 + sysret */
+static void __attribute__((naked)) user_enter(void *fn, void *ustack) {
+    __asm__ volatile(
+        "movq %rsp, g_user_kern_rsp(%rip)\n\t"
+        "movl $1, g_in_user(%rip)\n\t"
+        "movq %rdi, %rcx\n\t"
+        "movq %rsi, %rsp\n\t"
+        "movq $0x202, %r11\n\t"
+        "sysretq\n\t"
+    );
+}
+
+/* 从用户态拉回内核：恢复保存的 rsp，ret 回 user_enter 的调用者 */
+static void __attribute__((naked)) user_kill(void) {
+    __asm__ volatile(
+        "movq g_user_kern_rsp(%rip), %rsp\n\t"
+        "movl $0, g_in_user(%rip)\n\t"
+        "movl $0, g_kill_user(%rip)\n\t"
+        "ret\n\t"
+    );
+}
+
 static void jump_user(void (*user_fn)(void), int ring) {
     static u8 user_stack[16384] __attribute__((aligned(16)));
     u64 fn, rsp;
@@ -89,12 +124,13 @@ static void jump_user(void (*user_fn)(void), int ring) {
     __asm__ volatile("movl $0xC0000081, %%ecx; xorl %%eax, %%eax;"
                      "movl $0x00180008, %%edx; wrmsr"
                      ::: "eax", "ecx", "edx", "memory");
+    g_user_pid = pid_alloc();   /* 给这个 Ring3 程序一个真 pid */
+    g_in_user = 1;              /* GetCurrentProcess() 据此返回用户 pid */
     __asm__ volatile(
         "movq %0, %%rcx;"      /* user_fn */
         "movq %1, %%rsp;"      /* user stack — sysret does NOT set RSP! */
-        "movq $0x202, %%r11;"  /* RFLAGS IF=1 — test IRQ-return iretq to Ring3 */
+        "movq $0x202, %%r11;"  /* RFLAGS IF=1 */
         "sysretq"
         :: "r"(fn), "r"(rsp) : "rcx", "r11", "rsp", "memory");
-    
-    for(;;);  /* not reached */
+    for(;;);  /* 正常不会回来 */
 }

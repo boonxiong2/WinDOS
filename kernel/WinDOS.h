@@ -12,10 +12,7 @@ const u32 yellow = 0x00FFFF00;
 const u32 trans = 0x00FF00FF;
 typedef u32 pid_t;
 
-// Process
-pid_t GetCurrentProcess();
-void ExitProcess(int code);
-void TerminateProcess(pid_t pid, int code);
+// Process —— 实现见下方 syscall 内联（6=TerminateProcess / 7=GetCurrentProcess）
 
 // Display
 void GetDesktopResolution(u32 *w, u32 *h);
@@ -63,13 +60,26 @@ static inline void DisableMinimize(void) {
 static inline void DisableClose(void) {
     __asm__ volatile("movq $5, %%rax; syscall" ::: "rax", "rcx", "r11", "memory");
 }
-/* TerminateProcess(pid)：无视上述软限制强制结束目标。
-   ⚠️ 目前只有"当前唯一进程"，pid 被忽略；实现是强制销毁窗口——
-   真正的进程终止（抢占 + 上下文回收）要等调度器接上。 */
-static inline void TerminateProcess(u32 pid) {
-    __asm__ volatile("movq $6, %%rax; movq %0, %%rdi; syscall"
-                     :: "r"((u64)pid) : "rax", "rdi", "rcx", "r11", "memory");
+/* GetCurrentProcess()：syscall 7 —— 返回当前 pid
+   （Ring3 程序拿自己的 pid；内核任务拿调度器的 pid；main = 0）*/
+static inline pid_t GetCurrentProcess(void) {
+    u64 r;
+    __asm__ volatile("movq $7, %%rax; syscall; movq %%rax, %0" : "=r"(r) :: "rcx", "r11", "memory");
+    return (pid_t)r;
 }
+/* TerminateProcess(pid, code)：syscall 6
+     pid = 0 或自己 → 自终止（切回内核，不再返回用户态）
+     pid = 其它任务 → 从调度器移除该任务
+     返回 -1 表示没有这个 pid
+   code 目前被忽略（没有退出码存储）*/
+static inline int TerminateProcess(pid_t pid, int code) {
+    u64 r;
+    __asm__ volatile("movq $6, %%rax; movq %1, %%rdi; movq %2, %%rsi; syscall; movq %%rax, %0"
+                     : "=r"(r) : "r"((u64)pid), "r"((u64)(int)code)
+                     : "rax", "rdi", "rsi", "rcx", "r11", "memory");
+    return (int)r;
+}
+static inline void ExitProcess(int code) { TerminateProcess(GetCurrentProcess(), code); }
 
 static inline void DrawRect(int x, int y, int w, int h, u32 color) {
     __asm__ volatile(

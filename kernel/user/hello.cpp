@@ -33,7 +33,16 @@ extern "C" void user_main(void) {
     DisableClose();
     WriteConsole("CHROME APIS OK\n");
     WriteConsole("NOW TERMINATE (close disabled)\n");
-    TerminateProcess(0);   /* 无视 DisableClose：强制销毁窗口 */
+    {
+        pid_t me = GetCurrentProcess();          /* syscall 7 */
+        char buf[48]; int n = 0;
+        const char *pre = "MY PID = ";
+        while (pre[n]) { buf[n] = pre[n]; n++; }
+        buf[n++] = (char)('0' + (me % 10));
+        buf[n++] = '\n'; buf[n] = 0;
+        WriteConsole(buf);
+        TerminateProcess(me, 0);                 /* syscall 6：按 pid 终止自己 */
+    }
 
     /* idle loop: mouse is handled by isr2c (kernel), so no polling API —
        just spin; PIT IRQs (IF=1) keep firing: isr20 → sysretq back. */

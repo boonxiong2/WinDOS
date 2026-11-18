@@ -27,7 +27,7 @@ struct Task {
 static Task g_tasks[SCHED_MAX];
 static int  g_cur = -1;
 static int  g_sched_ready = 0;
-static u32  g_next_pid = 1;
+/* pid 由 drivers/pid.h 统一分配（不再是调度器私有的计数器）*/
 
 /* 保存当前上下文 → *save；切换到 next 的上下文
    AT&T 语法；参数：rdi=&save, rsi=next_rsp */
@@ -73,7 +73,7 @@ static u32 sched_create(void (*entry)(void), const char *name) {
         Task *t = &g_tasks[i];
         t->stack = stacks + (i - 1) * SCHED_STACK;
         t->name = name;
-        t->pid = g_next_pid++;
+        t->pid = pid_alloc();
         t->state = 1;
         /* 栈帧（从低到高）：r15 r14 r13 r12 rbp rbx ret —— 与 sched_switch 的 pop 对应 */
         u64 *sp = (u64*)(t->stack + SCHED_STACK);
@@ -128,6 +128,12 @@ static int sched_kill(u32 pid) {
         return 0;
     }
     return -1;
+}
+
+/* 当前任务的 pid（main = 0）*/
+static u32 sched_current_pid(void) {
+    if (g_cur < 0) return 0;
+    return g_tasks[g_cur].pid;
 }
 
 static int sched_alive(void) {

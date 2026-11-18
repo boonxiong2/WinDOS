@@ -506,19 +506,26 @@ extern "C" u64 syscall_dispatch(void) {
     /* 6 = TerminateProcess(pid)：当前只有一个"进程"，pid 忽略。
        ⚠️ 现有实现只强制销毁窗口（无视 DisableClose）；真正的进程终止要等调度器。*/
     if (num == 6) {
-        /* 先试调度器任务（真"结束进程"）；没有这个 pid 再退回强制销毁窗口 */
-        if (a1 && sched_kill((u32)a1) == 0) {
-            char db[64]; ksprintf(db, "[SCHED] killed pid=%d\n", (int)a1); out_file_str(db);
+        /* TerminateProcess(pid, code)：rdi=pid, rsi=code(忽略) */
+        u32 pid = (u32)a1;
+        if (pid == 0) pid = g_user_pid;             /* 0 = 当前进程 */
+        if (pid != 0 && pid == g_user_pid && g_in_user) {
+            int idx = -1;
+            for (int t = g_wincnt - 1; t >= 0; t--)
+                if (g_wins[t].sht && g_wins[t].sht != g_login_sht) { idx = t; break; }
+            if (idx >= 0) win_kill(idx);
+            { char db[80]; ksprintf(db, "[KERNEL/USER] TerminateProcess(pid=%d) -> back to kernel\n", (int)pid); out_file_str(db); }
+            user_kill();                            /* 不返回用户态 */
             return 0;
         }
-        int idx = -1;
-        for (int i = g_wincnt - 1; i >= 0; i--) {
-            if (g_wins[i].sht && g_wins[i].sht != g_login_sht) { idx = i; break; }
+        if (pid != 0 && sched_kill(pid) == 0) {
+            char db[64]; ksprintf(db, "[SCHED] killed pid=%d\n", (int)pid); out_file_str(db);
+            return 0;
         }
-        if (idx < 0) return (u64)-1;
-        win_kill(idx);
-        return 0;
+        return (u64)-1;                             /* 没有这个 pid */
     }
+    /* 7 = GetCurrentProcess() → 当前 pid */
+    if (num == 7) return (u64)(g_in_user ? g_user_pid : sched_current_pid());
     if (num == 1) {
         /* 用户可访问区 = 已翻 US=1 的低内存（与上面 US 位翻转同一来源）。
            不能写死 8MB：.bss 涨到 10.6MB 后用户字符串/栈都在 8MB 以上，
@@ -534,7 +541,11 @@ extern "C" u64 syscall_dispatch(void) {
 }
 unsigned char keystatus[256];
 volatile u32 g_ticks;
-static int g_exfat_on_nvme = 0;   /* NVMe 上挂上 exFAT 后置 1：禁用裸扇区日志/自测 */
+static int g_exfat_on_nvme = 0;
+u64 g_user_kern_rsp = 0;      /* 进用户态前保存的内核栈 */
+volatile int g_in_user = 0;   /* 当前是否在 Ring3 */
+volatile int g_kill_user = 0; /* 请求终止用户程序 */
+u32 g_user_pid = 0;           /* Ring3 程序的 pid（jump_user 里分配）*/   /* NVMe 上挂上 exFAT 后置 1：禁用裸扇区日志/自测 */
 
 // 键盘扫描码 → 字符表（原版 WinDOS 的）：
 //   keytable0 = 普通键（无 Shift）  keytable1 = Shift 组合键
@@ -815,6 +826,7 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
         LOG_INFO("STARTUP text");
             
     // ── 创建 "WinDOS" 演示窗口（带渐变阴影——合成：下层−depth×step）──
+    #define ENABLE_DEMO_WINDOW 0   /* 1 = 建内核演示窗口（假应用窗口）；0 = 只有应用自己的窗口 */
     static u32 win_buf[(200*UI_SCALE+2*SHADOW)*(120*UI_SCALE+2*SHADOW)];
     draw_win_shadow(win_buf, 200*UI_SCALE, 120*UI_SCALE, "WinDOS", UI_SCALE, 7);
     LOG_INFO("STARTUP drawn");
@@ -841,12 +853,15 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
     sheet_setbuf(sht_back, back_buf, hr, vr, (u32)-1);
     sht_back->vx0 = 0; sht_back->vy0 = 0;
     sheet_updown(sht_back, 0);
-    struct SHEET *win_sht = sheet_alloc(&shtctl);
+    struct SHEET *win_sht = 0;
+    if (ENABLE_DEMO_WINDOW) win_sht = sheet_alloc(&shtctl);
+    if (win_sht) {
     sheet_setbuf(win_sht, win_buf, 200*UI_SCALE + 2 * SHADOW, 120*UI_SCALE + 2 * SHADOW, COL_INV);
     win_sht->vx0 = 80 - SHADOW; win_sht->vy0 = 72 - SHADOW;
     LOG_INFO("STARTUP wadd");
     sheet_updown(win_sht, 1);
     g_shadow_shts[g_shadow_cnt++] = win_sht;   /* ★ 注册阴影窗口——刷新联动 */
+    }
     LOG_INFO("STARTUP win");
 
     // ── 创建鼠标光标图层（源图 18x16 箭头 × UI_SCALE）──
@@ -933,7 +948,7 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
     g_login_sht = login_sht;
     /* ⑦ 注册任务栏按钮（WinDOS 窗口 + 登录窗口），并画到 back_buf */
     g_backfb = back_buf; g_back_sht = sht_back; g_hr2 = (int)hr; g_vr2 = (int)vr;
-    { struct WinSlot *w = &g_wins[g_wincnt++];
+    if (win_sht) { struct WinSlot *w = &g_wins[g_wincnt++];
       w->sht = win_sht; w->buf = win_buf; w->bw = 200*UI_SCALE+2*SHADOW; w->bh = 120*UI_SCALE+2*SHADOW;
       w->col_inv = COL_INV; w->x = win_sht->vx0; w->y = win_sht->vy0; w->title = "WinDOS"; w->min = 0; w->chrome = 7; }
     { struct WinSlot *w = &g_wins[g_wincnt++];
@@ -1195,7 +1210,7 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
             if(hb % 200 == 0){
                 /* 心跳只进串口（不落盘：否则盘上大半都是 SYSTEM ALIVE） */
                 char dbg[64];
-                ksprintf(dbg, "[KERNEL/INFO] t=%d i21=%d SYSTEM ALIVE\n", g_ticks, _isr21_fires);
+                ksprintf(dbg, "[KERNEL/INFO] t=%d i21=%d um=%x SYSTEM ALIVE\n", g_ticks, _isr21_fires, (u32)user_marker);
                 out_str_serial(dbg);
                 if (g_exfat_on_nvme) filelog_flush();   /* 文件日志 */
                 else logdisk_flush();                   /* 裸扇区日志 */
@@ -1221,9 +1236,9 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
             io_sti();
             {char dbg[32]; ksprintf(dbg,"[KERNEL/INFO] k=%02X",d); LOG_INFO(dbg);}
             if(d<0x80){   // 按下键（<0x80）；>=0x80 是释放
-                if(d==0x3B){ win_minimize(win_sht); continue; }
-                if(d==0x3C){ win_maximize(win_sht); continue; }
-                if(d==0x3D){ win_restore_for_drag(win_sht, 600, 300); continue; }   /* DEBUG: F3 = 模拟拖拽还原 */   /* DEBUG: F2 = 最大化/还原 */   /* DEBUG: F1 = 最小化 WinDOS 窗口 */
+                if(d==0x3B){ if(win_sht) win_minimize(win_sht); continue; }
+                if(d==0x3C){ if(win_sht) win_maximize(win_sht); continue; }
+                if(d==0x3D){ if(win_sht) win_restore_for_drag(win_sht, 600, 300); continue; }   /* DEBUG: F3 = 模拟拖拽还原 */   /* DEBUG: F2 = 最大化/还原 */   /* DEBUG: F1 = 最小化 WinDOS 窗口 */
                 // 扫描码 → 字符（Shift 按下用 keytable1，否则 keytable0）
                 char s0 = (key_shift==0) ? keytable0[d] : keytable1[d];
                 // 大小写规则（原版）：大写字母在
