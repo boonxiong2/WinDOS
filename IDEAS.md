@@ -121,3 +121,27 @@
   - 验证：登录输入 `hello` 回车 → `J3` → `HELLO FROM RING3`（syscall 从 Ring3 打进内核并打印）；
     `info registers`：`CPL=3`、`CS =002b DPL=3 CS64`、`SS =0023 DPL=3 DS [-WA]`；
     Ring3 下连续 15s+、每秒 ~37 次 PIT 中断全部返回无 #GP（无蓝屏、无重启）
+
+---
+
+## 2026-11-18 进度与下一步（落盘，避免新会话重新研究）
+
+### 已完成（均有实测判据）
+- **动态内存**：`.bss` 11.1MB → 1.07MB；`back_buf`/`lm_map` 从 UEFI 64MB 堆分配；引导器预留 16MB → 4MB
+- **exFAT 多簇写**：连续 N 簇（`NoFatChain=1`）→ `BIG.TXT` 20000B 写读一致
+- **覆盖 / 删除**：同名复用条目槽 + 释放旧簇；删除把条目组置 `0xE5` 并释放簇
+- **真校验和**：`SetChecksum`（16 位旋转加，跳过 byte2-3）、`NameHash`（UTF-16 逐字节）
+- **日志写文件**：`WINDOS.LOG`（exFAT 卷上，16KB 缓冲，整缓冲重写）
+- **窗口 API**：`DisableMaximize/DisableMinimize/DisableClose`（syscall 3/4/5，软限制）+ `TerminateProcess`（syscall 6）
+- **协作式调度器** `desk/sched.h`：正确保存 rbx/rbp/r12-r15；A/B 交替 3 步、`sched_kill` 后死循环任务立即停止
+- **图标**：最大化=单方框；禁用项灰色（`0xAAAAAA`）
+
+### 下一步（最高优先）
+**把 Ring3 用户程序变成调度任务，支持抢占与真正终止**
+1. `jump_user` 改成 `user_enter(fn, ustack)`（naked：入口存 `rsp` → `g_user_kern_rsp`，置 `g_in_user=1`，`sysretq`）
+2. 进用户态前把 `TSS.RSP0` 换成独立 ISR 栈（8KB），否则定时器中断帧会踩掉保存的内核栈帧；`user_kill` 恢复 `rsp` 后 `ret` 回 `jump_user` 的调用者，并把 `RSP0` 换回
+3. `TerminateProcess(0)` = 置 `g_kill_user`，由 PIT 中断或 syscall 返回路径拉回内核
+4. 判据：用户程序被终止后主循环心跳继续、桌面正常、无 `EXC`
+
+### 其余待办
+USB xHCI（真机键鼠）、SMP/APIC/ACPI、SMEP/SMAP、内核页 US 收回 0、ACPI 关机、FAT32 只读、VFS
