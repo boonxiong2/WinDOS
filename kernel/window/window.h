@@ -274,39 +274,12 @@ static inline void sheet_refresh(struct SHEET *sht, int bx0, int by0, int bx1, i
     }
 }
 
-/* 移动图层：只重画「位移带」，不重画整窗。
-   self=1 → 画本层（新盖上的条带）；self=0 → 从下层重画（旧位置露出来的条带） */
-static inline void sheet_slide_band(struct SHTCTL *ctl, struct SHEET *sht,
-                                    int x0, int y0, int x1, int y1, int self) {
-    if (x0 >= x1 || y0 >= y1) return;
-    if (self) {
-        sheet_refreshmap(ctl, x0, y0, x1, y1, sht->height);
-        sheet_refreshsub(ctl, x0, y0, x1, y1, sht->height, sht->height);
-    } else {
-        sheet_refreshmap(ctl, x0, y0, x1, y1, 0);
-        sheet_refreshsub(ctl, x0, y0, x1, y1, 0, sht->height - 1);
-    }
-}
-
-/* 矩形 (ox,oy,W,H) 减去矩形 (nx,ny,W,H) 后剩下的部分——最多 4 条带 */
-static inline void sheet_slide_away(struct SHTCTL *ctl, struct SHEET *sht,
-                                    int ox, int oy, int nx, int ny, int self) {
-    int ox1 = ox + sht->bxsize, oy1 = oy + sht->bysize;
-    int nx1 = nx + sht->bxsize, ny1 = ny + sht->bysize;
-    int m0 = (oy > ny) ? oy : ny;          /* 两矩形重叠的行范围 */
-    int m1 = (oy1 < ny1) ? oy1 : ny1;
-    if (ny > oy) sheet_slide_band(ctl, sht, ox, oy, ox1, (ny < oy1) ? ny : oy1, self);
-    if (ny1 < oy1) sheet_slide_band(ctl, sht, ox, (ny1 > oy) ? ny1 : oy, ox1, oy1, self);
-    if (m1 > m0) {
-        if (nx > ox) sheet_slide_band(ctl, sht, ox, m0, (nx < ox1) ? nx : ox1, m1, self);
-        if (nx1 < ox1) sheet_slide_band(ctl, sht, (nx1 > ox) ? nx1 : ox, m0, ox1, m1, self);
-    }
-}
-
-/* 移动图层到新位置（窗口拖拽/光标移动都走这）：
-   只刷两个「位移带」——成本跟位移量×窗口周长有关，跟窗口面积无关。
-   （旧实现每次重画整窗 4 遍：1280×800 拖一下就是 400 万像素 × 图层数，
-     而 PS/2 每秒 100 个移动包——永远追不上，所以拖大窗口直接卡死） */
+/* 移动图层到新位置（拖拽/光标都走这）：
+   只重画「旧位置 ∪ 新位置」这一块，从下层一路重画到本层。
+   两个坑都在这条路上踩过：
+     · 只刷边界条带不行——窗口/光标的图案跟着一起挪，交集也得重画；
+     · 交集只补本层像素也不行——本层透明处（光标周围、窗口阴影）留着旧像素就是拖尾。
+   并集是最小的正确区域（比整屏小，比条带大）。 */
 static inline void sheet_slide(struct SHEET *sht, int vx0, int vy0) {
     struct SHTCTL *ctl = sht->ctl;
     int old_vx0 = sht->vx0, old_vy0 = sht->vy0;
@@ -314,8 +287,13 @@ static inline void sheet_slide(struct SHEET *sht, int vx0, int vy0) {
     sht->vx0 = vx0;
     sht->vy0 = vy0;
     if (sht->height >= 0) {
-        sheet_slide_away(ctl, sht, old_vx0, old_vy0, vx0, vy0, 0);   /* 旧位置露底 */
-        sheet_slide_away(ctl, sht, vx0, vy0, old_vx0, old_vy0, 1);   /* 新位置盖上 */
+        int W = sht->bxsize, H = sht->bysize;
+        int x0 = (old_vx0 < vx0) ? old_vx0 : vx0;
+        int y0 = (old_vy0 < vy0) ? old_vy0 : vy0;
+        int x1 = ((old_vx0 > vx0) ? old_vx0 : vx0) + W;
+        int y1 = ((old_vy0 > vy0) ? old_vy0 : vy0) + H;
+        sheet_refreshmap(ctl, x0, y0, x1, y1, 0);
+        sheet_refreshsub(ctl, x0, y0, x1, y1, 0, sht->height);
     }
 }
 
