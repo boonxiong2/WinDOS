@@ -79,132 +79,86 @@ void kfree(void *ptr);
    不许把多个 "movq %N, %%reg" 写在同一条 asm 里：编译器可能把 %0 分给 %rsi、
    把 %1 分给 %rdi，两条 mov 就互相覆盖（实测打出一串乱码）。
    一个寄存器一条 asm，并把目标寄存器列进 clobber —— 编译器就不会再把它分给操作数。
-   最后一条 asm 只做 syscall。 */
-#define SYS_ARG(reg, val) \
-    __asm__ volatile("movq %0, %%" reg :: "r"((u64)(val)) : reg, "memory")
-#define SYS_CALL() \
-    __asm__ volatile("syscall" ::: "rax", "rcx", "r11", "memory")
-#define SYS_NUM(n) \
-    __asm__ volatile("movq $" n ", %%rax" ::: "rax", "memory")
+   最后一条 asm 只做 syscall。
+
+   ★ clobber 只写"会被改、但编译器看不见结果"的寄存器。
+     不要在 asm 里给 rax/rdi 赋值又把它们列进 clobber —— 编译器会认为
+     那个值已经作废，后面的 mov 搬的就是垃圾（实测把 syscall 号打成了
+     504550507，rsp 也变成 msg 指针）。赋值用 "=r" 输出才是对的。 */
+/* 一条 asm 干完：先写号、再装参数、最后 syscall。
+   模板里把 %0 放最后当输入操作数，并在 mov 前用 "movq %0,%%rax" ——
+   实测把"号"和"参数"拆成两条 asm 时，参数会被分到 %rax 把号冲掉。 */
+#define SYS0(n) \
+    __asm__ volatile("movq $" n ", %%rax; syscall" ::: "rcx", "r11", "memory")
+#define SYS1(n, a) \
+    __asm__ volatile("movq %0, %%rdi; movq $" n ", %%rax; syscall" :: "r"((u64)(a)) : "rcx", "r11", "memory")
+#define SYS2(n, a, b) \
+    __asm__ volatile("movq %0, %%rdi; movq %1, %%rsi; movq $" n ", %%rax; syscall" \
+                     :: "r"((u64)(a)), "r"((u64)(b)) : "rcx", "r11", "memory")
+#define SYS_RET1(n, a, out) \
+    __asm__ volatile("movq %1, %%rdi; movq $" n ", %%rax; syscall; movq %%rax, %0" \
+                     : "=r"(out) : "r"((u64)(a)) : "rcx", "r11", "memory")
+#define SYS_RET0(n, out) \
+    __asm__ volatile("movq $" n ", %%rax; syscall; movq %%rax, %0" \
+                     : "=r"(out) :: "rcx", "r11", "memory")
+/* 6 参数版（窗口 API 用）：rdi/rsi/rdx/r10/r8/r9 */
+#define SYS6(n, a, b, c, d, e, f) \
+    __asm__ volatile("movq %0, %%rdi; movq %1, %%rsi; movq %2, %%rdx;" \
+                     "movq %3, %%r10; movq %4, %%r8; movq %5, %%r9;" \
+                     "movq $" n ", %%rax; syscall" \
+                     :: "r"((u64)(a)), "r"((u64)(b)), "r"((u64)(c)), \
+                        "r"((u64)(d)), "r"((u64)(e)), "r"((u64)(f)) \
+                     : "rcx", "r11", "memory")
 
 /* ── Win32-style syscall API (Ring3 user programs) ──
    syscall ABI: rax=num, rdi,rsi,rdx,r10,r8,r9 (rcx clobbered by CPU) */
-static inline void WriteConsole(const char *s) {
-    SYS_NUM(SYS_S(SYS_WRITE_CONSOLE));
-    SYS_ARG("rdi", s);
-    SYS_CALL();
-}
+static inline void WriteConsole(const char *s) { SYS1(SYS_S(SYS_WRITE_CONSOLE), s); }
 /* ── 窗口按钮软限制（syscall 3/4/5）──
    注意：这是"界面层"的限制，不是安全边界 —— 管理员权限下
    TerminateProcess 依然可以结束进程。 */
-static inline void DisableMaximize(void) {
-    SYS_NUM(SYS_S(SYS_DISABLE_MAXIMIZE));
-    SYS_CALL();
-}
-static inline void DisableMinimize(void) {
-    SYS_NUM(SYS_S(SYS_DISABLE_MINIMIZE));
-    SYS_CALL();
-}
-static inline void DisableClose(void) {
-    SYS_NUM(SYS_S(SYS_DISABLE_CLOSE));
-    SYS_CALL();
-}
-/* GetCurrentProcess()：syscall 7 —— 返回当前 pid
-   （Ring3 程序拿自己的 pid；内核任务拿调度器的 pid；main = 0）*/
+static inline void DisableMaximize(void) { SYS0(SYS_S(SYS_DISABLE_MAXIMIZE)); }
+static inline void DisableMinimize(void) { SYS0(SYS_S(SYS_DISABLE_MINIMIZE)); }
+static inline void DisableClose(void)    { SYS0(SYS_S(SYS_DISABLE_CLOSE)); }
+/* GetCurrentProcess()：syscall 7 —— 返回当前 pid */
 static inline pid_t GetCurrentProcess(void) {
-    u64 r;
-    SYS_NUM(SYS_S(SYS_GET_CURRENT_PROCESS));
-    __asm__ volatile("syscall; movq %%rax, %0" : "=r"(r) :: "rax", "rcx", "r11", "memory");
-    return (pid_t)r;
+    u64 r; SYS_RET0(SYS_S(SYS_GET_CURRENT_PROCESS), r); return (pid_t)r;
 }
 /* TerminateProcess(pid, code)：syscall 6
-     pid = 0 或自己 → 自终止（切回内核，不再返回用户态）
-     pid = 其它任务 → 从调度器移除该任务
-     返回 -1 表示没有这个 pid
-   code 目前被忽略（没有退出码存储）*/
+     pid = 0 或自己 → 自终止；其它 pid → 从调度器移除；返回 -1 = 没有这个 pid */
 static inline int TerminateProcess(pid_t pid, int code) {
     u64 r;
-    SYS_NUM(SYS_S(SYS_TERMINATE_PROCESS));
-    SYS_ARG("rdi", pid);
-    SYS_ARG("rsi", (u64)(int)code);
-    __asm__ volatile("syscall; movq %%rax, %0" : "=r"(r) :: "rax", "rcx", "r11", "memory");
+    __asm__ volatile("movq %1, %%rdi; movq %2, %%rsi; movq $" SYS_S(SYS_TERMINATE_PROCESS)
+                     ", %%rax; syscall; movq %%rax, %0"
+                     : "=r"(r) : "r"((u64)pid), "r"((u64)(int)code) : "rcx", "r11", "memory");
     return (int)r;
 }
 static inline void ExitProcess(int code) { TerminateProcess(GetCurrentProcess(), code); }
 
 /* ── 系统信息 / 调试 / 输入（8–13）── */
 static inline unsigned long long GetTickCount(void) {
-    u64 r;
-    SYS_NUM(SYS_S(SYS_GET_TICK_COUNT));
-    __asm__ volatile("syscall; movq %%rax, %0" : "=r"(r) :: "rax", "rcx", "r11", "memory");
-    return r;
+    u64 r; SYS_RET0(SYS_S(SYS_GET_TICK_COUNT), r); return r;
 }
-static inline void Sleep(u32 ms) {
-    SYS_NUM(SYS_S(SYS_SLEEP));
-    SYS_ARG("rdi", ms);
-    SYS_CALL();
-}
-static inline void GetDesktopResolution(u32 *w, u32 *h) {
-    SYS_NUM(SYS_S(SYS_GET_DESKTOP_RES));
-    SYS_ARG("rdi", w);
-    SYS_ARG("rsi", h);
-    SYS_CALL();
-}
-static inline void DebugPrint(const char *s) {
-    SYS_NUM(SYS_S(SYS_DEBUG_PRINT));
-    SYS_ARG("rdi", s);
-    SYS_CALL();
-}
-static inline void FatalError(const char *msg) {
-    SYS_NUM(SYS_S(SYS_FATAL_ERROR));
-    SYS_ARG("rdi", msg);
-    SYS_CALL();
-}
-static inline void GetMousePos(int *x, int *y) {
-    SYS_NUM(SYS_S(SYS_GET_MOUSE_POS));
-    SYS_ARG("rdi", x);
-    SYS_ARG("rsi", y);
-    SYS_CALL();
-}
+static inline void Sleep(u32 ms)                   { SYS1(SYS_S(SYS_SLEEP), ms); }
+static inline void GetDesktopResolution(u32 *w, u32 *h) { SYS2(SYS_S(SYS_GET_DESKTOP_RES), w, h); }
+static inline void DebugPrint(const char *s)       { SYS1(SYS_S(SYS_DEBUG_PRINT), s); }
+static inline void FatalError(const char *msg)     { SYS1(SYS_S(SYS_FATAL_ERROR), msg); }
+static inline void GetMousePos(int *x, int *y)     { SYS2(SYS_S(SYS_GET_MOUSE_POS), x, y); }
 
 /* ── 未实现：窗口 API（NaN 调用号，内核回 unimplemented）── */
 static inline void DrawRect(int x, int y, int w, int h, u32 color) {
-    SYS_NUM(SYS_S(SYS_NA_DRAW_RECT));
-    SYS_ARG("rdi", x);
-    SYS_ARG("rsi", y);
-    SYS_ARG("rdx", w);
-    SYS_ARG("r10", h);
-    SYS_ARG("r8", color);
-    SYS_CALL();
+    SYS6(SYS_S(SYS_NA_DRAW_RECT), x, y, w, h, color, 0);
 }
 static inline int CreateWindow(int x, int y, int w, int h, const char *title) {
     u64 ret;
-    SYS_NUM(SYS_S(SYS_NA_CREATE_WINDOW));
-    SYS_ARG("rdi", x);
-    SYS_ARG("rsi", y);
-    SYS_ARG("rdx", w);
-    SYS_ARG("r10", h);
-    SYS_ARG("r8", title);
-    __asm__ volatile("syscall; movq %%rax, %0" : "=r"(ret) :: "rax", "rcx", "r11", "memory");
+    __asm__ volatile("movq %1, %%rdi; movq %2, %%rsi; movq %3, %%rdx; movq %4, %%r10; movq %5, %%r8;"
+                     "movq $" SYS_S(SYS_NA_CREATE_WINDOW) ", %%rax; syscall; movq %%rax, %0"
+                     : "=r"(ret) : "r"((u64)x), "r"((u64)y), "r"((u64)w), "r"((u64)h), "r"((u64)title)
+                     : "rcx", "r11", "memory");
     return (int)ret;
 }
 static inline void FillRect(int win, int x, int y, int w, int h, u32 color) {
-    SYS_NUM(SYS_S(SYS_NA_FILL_RECT));
-    SYS_ARG("rdi", win);
-    SYS_ARG("rsi", x);
-    SYS_ARG("rdx", y);
-    SYS_ARG("r10", w);
-    SYS_ARG("r8", h);
-    SYS_ARG("r9", color);
-    SYS_CALL();
+    SYS6(SYS_S(SYS_NA_FILL_RECT), win, x, y, w, h, color);
 }
-static inline void DestroyWindow(int win) {
-    SYS_NUM(SYS_S(SYS_NA_DESTROY_WINDOW));
-    SYS_ARG("rdi", win);
-    SYS_CALL();
-}
+static inline void DestroyWindow(int win) { SYS1(SYS_S(SYS_NA_DESTROY_WINDOW), win); }
 /* PollInput: 光标由内核 isr2c 维护，用户程序不需要轮询；留着占位 */
-static inline void PollInput(void) {
-    SYS_NUM(SYS_S(SYS_NA_POLL_INPUT));
-    SYS_CALL();
-}
+static inline void PollInput(void)        { SYS0(SYS_S(SYS_NA_POLL_INPUT)); }

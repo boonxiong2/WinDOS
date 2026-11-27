@@ -127,6 +127,7 @@ static void jump_user(void (*user_fn)(void), int ring) {
     g_user_pid = pid_alloc();   /* 给这个 Ring3 程序一个真 pid */
     g_in_user = 1;              /* GetCurrentProcess() 据此返回用户 pid */
     __asm__ volatile(
+        "movq %%rsp, g_user_kern_rsp(%%rip);"  /* 记下内核栈顶——syscall 进来要切回来 */
         "movq %0, %%rcx;"      /* user_fn */
         "movq %1, %%rsp;"      /* user stack — sysret does NOT set RSP! */
         "movq $0x202, %%r11;"  /* RFLAGS IF=1 */

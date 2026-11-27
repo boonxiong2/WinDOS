@@ -614,6 +614,7 @@ unsigned char keystatus[256];
 volatile u32 g_ticks;
 static int g_exfat_on_nvme = 0;
 u64 g_user_kern_rsp = 0;      /* 进用户态前保存的内核栈 */
+u64 g_syscall_user_rsp = 0;   /* syscall 入口临时存用户栈（isr.S 用） */
 volatile int g_in_user = 0;   /* 当前是否在 Ring3 */
 volatile int g_kill_user = 0; /* 请求终止用户程序 */
 u32 g_user_pid = 0;           /* Ring3 程序的 pid（jump_user 里分配）*/   /* NVMe 上挂上 exFAT 后置 1：禁用裸扇区日志/自测 */

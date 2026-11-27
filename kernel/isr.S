@@ -4,8 +4,18 @@
 
 /* syscall entry: RAX=call num, RDI/RSI/RDX=args.
    syscall clobbers RCX (ret addr) & R11 (user RFLAGS) — save them,
-   call C dispatcher, restore, sysretq back to user mode. */
+   call C dispatcher, restore, sysretq back to user mode.
+
+   ★ 必须切内核栈：`syscall` 指令**不换栈**，进来时 RSP 还是用户栈。
+   如果就在这里压寄存器 + 调 C，内核的栈帧（ksprintf 的 96 字节缓冲、
+   日志缓冲、图层刷新）会盖在调用者的局部变量上——用户程序的 char buf[64]
+   会被写成机器码（实测打出一串 "PQRSUVWAPAQARASATAUAVAWH"）。
+   做法：用户 RSP 先存全局，换到 g_user_kern_rsp（进用户态前记下的），
+   压用户 RSP 当第一层，返回时 popq %rsp 恢复，再 sysretq。 */
 syscall_entry_asm:
+    movq %rsp, g_syscall_user_rsp(%rip)
+    movq g_user_kern_rsp(%rip), %rsp
+    pushq g_syscall_user_rsp(%rip)   /* [rsp] = 用户 RSP（返回时 pop 进 rsp）*/
     pushq %rbx
     pushq %rbp
     pushq %r12
@@ -32,6 +42,7 @@ syscall_entry_asm:
     popq %r12
     popq %rbp
     popq %rbx
+    popq %rsp           /* ← 恢复用户 RSP（sysret 自己不恢复 RSP）*/
     sysretq
 
 .macro ISR_STUB num, handler
