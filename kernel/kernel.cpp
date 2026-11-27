@@ -482,6 +482,21 @@ struct SHEET *g_login_sht = 0;
    注意：不能用 register-asm 变量读寄存器（编译器会优化掉 if），
    所以用显式 movq 读 RAX/RDI。 */
 extern "C" u8 _bss_end;   /* 用户可访问内存上界（按它推导——见下面 US 位翻转） */
+extern volatile u32 g_ticks;   /* PIT 时钟计数（定义在下方；这之前要用） */
+/* 用户指针必须在已翻 US=1 的区域里（上限按 _bss_end 推，不写死） */
+static u64 api_bad_ptr(const char *who, u64 p) {
+    char db[96];
+    ksprintf(db, "[KERNEL/API] %s: bad user ptr %lx\n", who, p);
+    out_file_str(db);
+    return (u64)-1;
+}
+
+static int user_ptr_ok(u64 p) {
+    u64 be; __asm__ volatile("lea %1, %0" : "=r"(be) : "m"(_bss_end));
+    u64 lim = (be + 0x1FFFFF) & ~0x1FFFFFull;
+    return (p >= 0x1000 && p < lim);
+}
+
 extern "C" u64 syscall_dispatch(void) {
     /* register-asm variables are UB (compiler optimizes the if away) —
        read regs explicitly with mov */
@@ -526,6 +541,48 @@ extern "C" u64 syscall_dispatch(void) {
     }
     /* 7 = GetCurrentProcess() → 当前 pid */
     if (num == 7) return (u64)(g_in_user ? g_user_pid : sched_current_pid());
+    /* 8 = GetTickCount() → 毫秒（PIT 100Hz，1 tick = 10ms） */
+    if (num == 8) return (u64)g_ticks * 10ull;
+    /* 9 = Sleep(ms)：开中断停机等时钟推进（Ring3 不许 hlt，内核代劳） */
+    if (num == 9) {
+        u32 target = (u32)g_ticks + ((u32)a1 + 9) / 10;
+        while ((u32)g_ticks < target) __asm__ volatile("sti; hlt; cli");
+        return 0;
+    }
+    /* 10 = GetDesktopResolution(w*, h*) */
+    if (num == 10) {
+        u64 a2; __asm__ volatile("movq %%rsi, %0" : "=r"(a2));
+        if (!user_ptr_ok(a1)) return api_bad_ptr("GetDesktopResolution w", a1);
+        if (!user_ptr_ok(a2)) return api_bad_ptr("GetDesktopResolution h", a2);
+        *(u32 *)a1 = (u32)g_hr2;
+        *(u32 *)a2 = (u32)g_vr2;
+        return 0;
+    }
+    /* 11 = DebugPrint(s) → 串口/日志 */
+    if (num == 11) {
+        if (!user_ptr_ok(a1)) return api_bad_ptr("DebugPrint", a1);
+        out_file_str((char *)a1);
+        out_file_str("\n");
+        return 0;
+    }
+    /* 12 = FatalError(s) → 用户程序自爆走内核 BSOD（指针先校验） */
+    if (num == 12) {
+        if (!user_ptr_ok(a1)) return (u64)-1;
+        out_file_str("[KERNEL/USER_API] FatalError: ");
+        out_file_str((char *)a1);
+        out_file_str("\n");
+        panic((const char *)a1);
+        return 0;
+    }
+    /* 13 = GetMousePos(x*, y*) → 屏幕坐标（图层坐标，含边框） */
+    if (num == 13) {
+        u64 a2; __asm__ volatile("movq %%rsi, %0" : "=r"(a2));
+        if (!user_ptr_ok(a1)) return api_bad_ptr("GetMousePos x", a1);
+        if (!user_ptr_ok(a2)) return api_bad_ptr("GetMousePos y", a2);
+        *(int *)a1 = g_mx;
+        *(int *)a2 = g_my;
+        return 0;
+    }
     /* 未实现 API：调用号是 NaN 载荷 0xFFFFFFF1..F5（指数全 1 → NaN），
        低 4 位就是 API 号。不占真编号，以后加多少 API 都不会撞号。
        （以前 CreateWindow 发 3、FillRect 发 4、DestroyWindow 发 5、
