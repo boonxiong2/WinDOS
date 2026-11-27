@@ -526,6 +526,20 @@ extern "C" u64 syscall_dispatch(void) {
     }
     /* 7 = GetCurrentProcess() → 当前 pid */
     if (num == 7) return (u64)(g_in_user ? g_user_pid : sched_current_pid());
+    /* 未实现 API：调用号是 NaN 载荷 0xFFFFFFF1..F5（指数全 1 → NaN），
+       低 4 位就是 API 号。不占真编号，以后加多少 API 都不会撞号。
+       （以前 CreateWindow 发 3、FillRect 发 4、DestroyWindow 发 5、
+         PollInput 发 6，和软限制/Terminate 撞号 → 静默错乱） */
+    if ((num & 0xFFFFFFF0u) == 0xFFFFFFF0u) {
+        static const char *nm[] = { "?", "DrawRect", "CreateWindow", "FillRect",
+                                    "DestroyWindow", "PollInput" };
+        u32 tag = (u32)(num & 0xFu);
+        char db[80];
+        ksprintf(db, "[KERNEL/API] unimplemented: %s (NaN %x)\n",
+                 (tag >= 1 && tag <= 5) ? nm[tag] : "?", (u32)num);
+        out_file_str(db);
+        return (u64)-1;
+    }
     if (num == 1) {
         /* 用户可访问区 = 已翻 US=1 的低内存（与上面 US 位翻转同一来源）。
            不能写死 8MB：.bss 涨到 10.6MB 后用户字符串/栈都在 8MB 以上，
