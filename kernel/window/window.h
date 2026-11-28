@@ -147,6 +147,22 @@ static inline void sheet_refreshmap(struct SHTCTL *ctl, int vx0, int vy0, int vx
 /* 真正画像素：区域内、高度 h0..h1 的图层，凡是 map 标记"属于我"(==sid)
    的像素就画到 framebuffer（"付钱"）
    同样有 vy/vx 越界防线 */
+/* 取第 h 层之下、屏幕坐标 (vx,vy) 的最终颜色——阴影的底色。
+   阴影是半透明的，必须叠在真实底色上；直接读 vram 会读到上一次合成的结果，
+   减两次就变深。这里从 h-1 往下找第一个不透明像素。 */
+static inline u32 shadow_under_color(struct SHTCTL *ctl, int vx, int vy, int h) {
+    for (int k = h - 1; k >= 0; k--) {
+        struct SHEET *s = ctl->sheets[k];
+        int bx = vx - s->vx0, by = vy - s->vy0;
+        if (bx < 0 || bx >= s->bxsize || by < 0 || by >= s->bysize) continue;
+        u32 p = s->buf[by * s->bxsize + bx];
+        if (p == s->col_inv) continue;
+        if (p & 0xFF000000) continue;
+        return p;
+    }
+    return 0x00008080;
+}
+
 static inline void sheet_refreshsub(struct SHTCTL *ctl, int vx0, int vy0, int vx1, int vy1, int h0, int h1) {
     int h, bx, by, vx, vy, bx0, by0, bx1, by1;
     u32 *buf, *vram = ctl->vram;
@@ -176,15 +192,19 @@ static inline void sheet_refreshsub(struct SHTCTL *ctl, int vx0, int vy0, int vx
                     vx = sht->vx0 + bx;
                     if (vx >= 0 && vx < ctl->xsize) {
                         if (map[vy * ctl->xsize + vx] == sid
+                            /* 半透明（阴影）像素：统一在这里补画（不管多层还是单层）。
+                               底色用 shadow_under_color 现算，所以重复画不会变深。 */
                             || (h == sht->height && (buf[by * sht->bxsize + bx] & 0xFF000000))) {
                             /* ★ 半透明（阴影）像素：当前层自己——无论单层/多层刷新都画（合成）
                                （map 是 0——下层可见——但本层阴影必须画——否则光标移动会"擦掉"阴影） */
                             u32 pix = buf[by * sht->bxsize + bx];
-                            if (pix & 0xFF000000) {
+                            if (pix == sht->col_inv) {
+                                /* 透明像素不画（否则粉紫 COL_INV 会直接上屏）*/
+                            } else if (pix & 0xFF000000) {
                                 /* ★ 阴影合成：像素 = 下层 − depth×step
                                    （越靠窗 depth 越大——每层减 step——变暗渐变） */
                                 u32 depth = pix & 0xFF;   /* 层数（draw_win_shadow 编码） */
-                                u32 dst = vram[vy * ctl->xsize + vx];
+                                u32 dst = shadow_under_color(ctl, vx, vy, h);
                                 u32 add = depth;   /* 每层 −1（step=1——浅阴影） */
                                 u32 r = (dst >> 16) & 0xFF, g = (dst >> 8) & 0xFF, b = dst & 0xFF;
                                 /* 减：阴影变暗（if/else clamp——三元会触发 clang -O2 优化陷阱 E06） */
@@ -256,6 +276,14 @@ static inline void sheet_updown(struct SHEET *sht, int height) {
    比如登录窗口输入框变了就刷新输入框那一块，不用全屏重画 */
 static inline void sheet_refresh(struct SHEET *sht, int bx0, int by0, int bx1, int by1) {
     if (sht->height >= 0) {
+        /* ★ 区域先夹到图层自身范围（含阴影的缓冲就是整个 bxsize×bysize）：
+           以前直接把 bx0..by1 加上 vx0/vy0 传下去，超出缓冲的部分会让
+           refreshsub 读到别的图层的像素，把屏幕刷黑。 */
+        if (bx0 < 0) bx0 = 0;
+        if (by0 < 0) by0 = 0;
+        if (bx1 > sht->bxsize) bx1 = sht->bxsize;
+        if (by1 > sht->bysize) by1 = sht->bysize;
+        if (bx1 <= bx0 || by1 <= by0) return;
         sheet_refreshsub(sht->ctl, sht->vx0 + bx0, sht->vy0 + by0,
                          sht->vx0 + bx1, sht->vy0 + by1, sht->height, sht->height);
         /* ★ 阴影联动：任意层刷新后——若与阴影层区域重叠——重画阴影层（合成读新下层） */
@@ -287,13 +315,22 @@ static inline void sheet_slide(struct SHEET *sht, int vx0, int vy0) {
     sht->vx0 = vx0;
     sht->vy0 = vy0;
     if (sht->height >= 0) {
-        int W = sht->bxsize, H = sht->bysize;
-        int x0 = (old_vx0 < vx0) ? old_vx0 : vx0;
-        int y0 = (old_vy0 < vy0) ? old_vy0 : vy0;
-        int x1 = ((old_vx0 > vx0) ? old_vx0 : vx0) + W;
-        int y1 = ((old_vy0 > vy0) ? old_vy0 : vy0) + H;
-        sheet_refreshmap(ctl, x0, y0, x1, y1, 0);
-        sheet_refreshsub(ctl, x0, y0, x1, y1, 0, sht->height);
+        /* haribote 原版：两小块，不做并集
+           ① 旧位置：map 从 0 重算（这块归谁），画面从 0 到 height-1（把盖住的内容画回来）
+           ② 新位置：map 从 height 登记，画面只刷本层 */
+        sheet_refreshmap(ctl, old_vx0, old_vy0, old_vx0 + sht->bxsize, old_vy0 + sht->bysize, 0);
+        sheet_refreshmap(ctl, vx0, vy0, vx0 + sht->bxsize, vy0 + sht->bysize, sht->height);
+        /* 旧位置：从 0 画到「本层之下」，把被盖住的内容全画回来。
+           ★ 但阴影像素在 refreshsub 里是「读 vram 再减 depth」——
+             vram 这块刚被下层内容覆盖过（干净底色），所以只会减一次，正确。
+             如果只画到 height-1，窗口层自己的阴影不会重画，
+             屏幕上就会留着"光标擦过时的旧底色"。 */
+        /* 旧位置：从 0 画到最顶。阴影合成现在用 shadow_under_color 取真实底色，
+           重复画也不会变深，所以可以放心把上层（含本层阴影、光标）全画一遍。 */
+        sheet_refreshsub(ctl, old_vx0, old_vy0, old_vx0 + sht->bxsize, old_vy0 + sht->bysize,
+                         0, ctl->top);
+        sheet_refreshsub(ctl, vx0, vy0, vx0 + sht->bxsize, vy0 + sht->bysize,
+                         sht->height, sht->height);
     }
 }
 
@@ -317,13 +354,24 @@ static inline void shtctl_refresh_all(struct SHTCTL *ctl) {
        以前直接写 vram，导致"只刷 back_buf"的路径（时钟/拖窗/任务栏按钮）
        永远覆盖不到任务栏——按钮画了也不显示。 */
     u32 *volatile bp = ctl->sheets[0]->buf;          /* volatile：-O2 内联复用基址 → #PF */
-    u32 bw = (u32)ctl->sheets[0]->bxsize;
-    u32 bh = (u32)ctl->sheets[0]->bysize;
+    /* ★ 用 ctl->xsize/ysize（屏幕真源），不用图层自己的 bxsize：
+       图层尺寸可能和屏幕不一致（历史上 back_buf 按 1920×1080 写死，
+       而实际模式是别的分辨率）→ 写不满/写出界都会让屏幕留黑。 */
+    u32 bw = (u32)ctl->xsize;
+    u32 bh = (u32)ctl->ysize;
     for (u32 y = 0; y < bh; y++) {
         u32 bg = (y >= bh - 40) ? 0 : 0x00008080;
         for (u32 x = 0; x < bw; x++) bp[y * bw + x] = bg;
     }
     if (g_taskbar_paint) g_taskbar_paint(ctl->sheets[0]->buf, bw, bw, bh);   /* 任务栏按钮画进 back_buf */
+    { extern void out_file_str(const char*); char db[128];
+      extern int ksprintf(char*, const char*, ...);
+      ksprintf(db, "[KERNEL/BG] ctl=%dx%d L0 v=%d,%d sz=%dx%d h=%d top=%d\n",
+               (int)ctl->xsize, (int)ctl->ysize,
+               ctl->sheets[0]->vx0, ctl->sheets[0]->vy0,
+               (int)ctl->sheets[0]->bxsize, (int)ctl->sheets[0]->bysize,
+               ctl->sheets[0]->height, ctl->top);
+      out_file_str(db); }
     sheet_refreshmap(ctl, 0, 0, ctl->xsize, ctl->ysize, 0);
     sheet_refreshsub(ctl, 0, 0, ctl->xsize, ctl->ysize, 0, ctl->top);       /* ★ 0 起：包含 back 层 */
 }

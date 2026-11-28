@@ -24,16 +24,17 @@ syscall_entry_asm:
     pushq %r15
     pushq %r11          /* user RFLAGS (sysret needs it) */
     pushq %rcx          /* user return address (sysret needs it) */
-    /* preserve syscall arg regs across the C dispatcher (SysV clobbers
-       caller-saved regs). RAX is the return value — left untouched. */
-    pushq %rdi          /* arg1 */
-    pushq %rsi          /* arg2 */
-    pushq %rdx          /* arg3 */
-    pushq %r10          /* arg4 */
-    pushq %r8           /* arg5 */
-    pushq %r9           /* arg6 */
+    /* ★ 参数必须存进全局：C 函数一开始就会用 rdx/rsi/rdi 装自己的东西，
+       直接让 syscall_dispatch 读寄存器只会读到垃圾（实测 w 变成 5亿）。
+       RAX 是返回值，不动它。 */
+    movq %rax, g_sys_num(%rip)
+    movq %rdi, g_sys_arg0(%rip)
+    movq %rsi, g_sys_arg1(%rip)
+    movq %rdx, g_sys_arg2(%rip)
+    movq %r10, g_sys_arg3(%rip)
+    movq %r8,  g_sys_arg4(%rip)
+    movq %r9,  g_sys_arg5(%rip)
     call syscall_dispatch
-    addq $48, %rsp      /* drop saved args (6*8); RAX = return value */
     popq %rcx
     popq %r11
     popq %r15

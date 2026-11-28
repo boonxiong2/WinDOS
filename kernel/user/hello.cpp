@@ -5,7 +5,12 @@
 #include "../WinDOS.h"   /* Win32-style API lives here */
 
 extern "C" void user_main(void);
+/* 编进内核时用内核的 user_marker；作为独立程序（APP.BIN）时自己定义一份 */
+#ifndef STANDALONE_APP
 extern "C" volatile u32 user_marker;  /* sysret marker */
+#else
+extern "C" volatile u32 user_marker = 0;
+#endif
 
 /* ═══════════════════════════════════════════════════
  * hello.cpp — 用户态（Ring 3）程序
@@ -28,20 +33,26 @@ extern "C" void user_main(void) {
         "syscall"
         :: : "rax", "rdi", "rcx", "r11", "memory");
     /* 窗口按钮软限制演示：三个 API 各调一次（syscall 3/4/5）*/
+    int h0 = CreateWindow(200, 120, 500, 300, "Example");   /* 存句柄，改名要用 */
+    Sleep(3000);
     DisableMaximize();
     DisableMinimize();
     DisableClose();
+    Sleep(3000);
+    RenameWindow(h0, "Renamed");                   /* 用句柄改名（GetCurrentWindow 已移除）*/
+    Sleep(3000);                                   /* 留 3 秒看清楚标题变了 */
     WriteConsole("CHROME APIS OK\n");
+
     WriteConsole("NOW TERMINATE (close disabled)\n");
     {
-        pid_t me = GetCurrentProcess();          /* syscall 7 */
+        pid_t me = GetCurrentProcessID();        /* syscall 18：进程 ID */
         char buf[48]; int n = 0;
         const char *pre = "MY PID = ";
         while (pre[n]) { buf[n] = pre[n]; n++; }
         buf[n++] = (char)('0' + (me % 10));
         buf[n++] = '\n'; buf[n] = 0;
         WriteConsole(buf);
-        TerminateProcess(me, 0);                 /* syscall 6：按 pid 终止自己 */
+        ExitProcess(0);                          /* syscall 2：显式退出 */
     }
 
     /* idle loop: mouse is handled by isr2c (kernel), so no polling API —

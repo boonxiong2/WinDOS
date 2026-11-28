@@ -19,3 +19,18 @@
 #include "stdio.h"
 #include "stdarg.h"
 #include "exception.h"
+#include "fs/loader.h"
+#include "sys/draw.h"
+#include "sys/panic.h"
+#include "build_info.h"
+#include "fs/exfat.h"
+#include "fs/ata.h"
+#include "fs/nvme.h"
+#include "desk/page.h"
+#include "sys/logdisk.h"
+#include "desk/sched.h"
+#include "types.h"
+
+//systemcalls声明
+int ExitProcess(u32 code);
+int disable(u32 num);

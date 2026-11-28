@@ -3,6 +3,7 @@
 #include "../drivers/pid.h"
 #include "stdio.h"       /* ksprintf（jump_user 的调试日志）*/
 #include "serial.h"   /* pid_alloc：给 Ring3 程序分配真 pid */
+#include "../desk/page.h"  /* 用户栈动态分配 */
 #include "../boot/types.h"
 
 /* GDT layout matches SYSRET synthetic segments (NanOS convention):
@@ -101,22 +102,31 @@ static void __attribute__((naked)) user_enter(void *fn, void *ustack) {
     );
 }
 
-/* 从用户态拉回内核：恢复保存的 rsp，ret 回 user_enter 的调用者 */
+/* 从用户态拉回内核：切回内核栈，然后**直接跳到 back_to_kernel**（不回 jump_user）。
+   原因：jump_user 用的是一条独立 ISR 栈，_start 的返回地址不在这条栈上，
+   ret 出去会到垃圾地址。 */
+extern "C" void back_to_kernel(void) __attribute__((noreturn));
 static void __attribute__((naked)) user_kill(void) {
     __asm__ volatile(
         "movq g_user_kern_rsp(%rip), %rsp\n\t"
         "movl $0, g_in_user(%rip)\n\t"
         "movl $0, g_kill_user(%rip)\n\t"
-        "ret\n\t"
+        "call back_to_kernel\n\t"
+        "ud2\n\t"
     );
 }
 
-static void jump_user(void (*user_fn)(void), int ring) {
-    static u8 user_stack[16384] __attribute__((aligned(16)));
+/* jump_user：跳到任意地址（编译期函数 或 从盘上加载的映像入口）*/
+static void jump_user(u64 user_entry, int ring) {
+    void (*user_fn)(void) = (void (*)(void))user_entry;
+    /* 用户栈：动态分配 16KB（4 页）。不够由程序自己 AllocMem 申请。
+       保留指针便于将来 TerminateProcess 时归还。 */
+    static u8 *user_stack = 0;
+    if (!user_stack) user_stack = (u8*)page_alloc(4);
+    if (!user_stack) { out_file_str("[KERNEL/USER] user stack alloc FAIL\n"); return; }
     u64 fn, rsp;
     __asm__ volatile("lea %1, %0" : "=r"(fn) : "m"(*user_fn));
-    __asm__ volatile("lea %1, %0" : "=r"(rsp) : "m"(user_stack[0]));
-    rsp += sizeof(user_stack) - 8;
+    rsp = (u64)user_stack + 16384 - 8;
     /* EFER.SCE = 1 */
     __asm__ volatile("movl $0xC0000080, %%ecx; rdmsr; orl $1, %%eax; wrmsr"
                      ::: "eax", "ecx", "edx", "memory");
@@ -124,14 +134,28 @@ static void jump_user(void (*user_fn)(void), int ring) {
     __asm__ volatile("movl $0xC0000081, %%ecx; xorl %%eax, %%eax;"
                      "movl $0x00180008, %%edx; wrmsr"
                      ::: "eax", "ecx", "edx", "memory");
-    g_user_pid = pid_alloc();   /* 给这个 Ring3 程序一个真 pid */
+    /* 建进程槽：拿到句柄（表下标）+ 分配 pid */
+    extern handle_t g_user_handle;
+    pid_t upid = 0;
+    handle_t uh = proc_create(&upid, 0);   /* Ring3 程序还没有 Task 对象，先传 0 */
+    if (uh < 0) { out_file_str("[KERNEL/USER] proc table full\n"); return; }
+    g_user_pid = upid;
+    g_user_handle = uh;
     g_in_user = 1;              /* GetCurrentProcess() 据此返回用户 pid */
+    /* ★ 独立内核栈：Ring3 期间所有 syscall / 中断都在这条栈上跑。
+       以前直接记 %rsp（= _start 的调用栈），syscall 的 14 个寄存器 + C 栈帧
+       压进去就把 _start 的局部变量盖掉，ExitProcess 回内核后 ret 到垃圾。
+       现在单独分配 16KB，只放一条假的返回地址。 */
+    static u8 *kern_isr_stack = 0;
+    if (!kern_isr_stack) kern_isr_stack = (u8*)page_alloc(4);
+    if (!kern_isr_stack) { out_file_str("[KERNEL/USER] kern stack alloc FAIL\n"); return; }
+    u64 ktop = (u64)kern_isr_stack + 16384;
     __asm__ volatile(
-        "movq %%rsp, g_user_kern_rsp(%%rip);"  /* 记下内核栈顶——syscall 进来要切回来 */
+        "movq %2, g_user_kern_rsp(%%rip);"     /* syscall/中断切到独立内核栈 */
         "movq %0, %%rcx;"      /* user_fn */
         "movq %1, %%rsp;"      /* user stack — sysret does NOT set RSP! */
         "movq $0x202, %%r11;"  /* RFLAGS IF=1 */
         "sysretq"
-        :: "r"(fn), "r"(rsp) : "rcx", "r11", "rsp", "memory");
+        :: "r"(fn), "r"(rsp), "r"(ktop) : "rcx", "r11", "rsp", "memory");
     for(;;);  /* 正常不会回来 */
 }

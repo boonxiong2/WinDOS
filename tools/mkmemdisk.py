@@ -33,15 +33,21 @@ LIMIT = 0x40000      # 引导器缓冲 256KB
 
 
 def file_entry(buf, off, data_len, alloc, first_cluster):
-    """0x81 文件目录条目 + 0x85 流扩展（引导器按这个位置读长度和首簇）"""
+    """0x81 文件条目 + 0xC0 流扩展
+
+    字段位置必须和 kernel/fs/exfat.cpp 一致（那里按 0xC0 读）：
+      0xC0 + 20 : 首簇 (u32)
+      0xC0 + 24 : 数据长度 (u64)
+    以前这里写的是 0x85 类型 + 首簇 @+16 → 内核认不出，读到 size=0。
+    """
     buf[off] = 0x81                       # 文件条目
     struct.pack_into("<Q", buf, off + 16, data_len)
     struct.pack_into("<Q", buf, off + 24, alloc)
     s = off + 32                          # 流扩展紧跟其后
-    buf[s] = 0x85
+    buf[s] = 0xC0                         # 流条目（内核按 0xC0 识别）
     struct.pack_into("<Q", buf, s + 8, data_len)
-    struct.pack_into("<I", buf, s + 16, first_cluster)   # 首簇
-    struct.pack_into("<Q", buf, s + 24, data_len)        # 数据长度
+    struct.pack_into("<I", buf, s + 20, first_cluster)   # 首簇 @+20
+    struct.pack_into("<Q", buf, s + 24, data_len)        # 数据长度 @+24
     return off + 32
 
 
@@ -49,17 +55,22 @@ def name_entry(buf, off, name):
     """0xC0|n 文件名条目（UTF-16LE，n = 字符数）"""
     ch = name.encode("utf-16le")
     n = len(name)
-    buf[off] = 0xC0 | (n & 0x3F)          # bit6=1 = secondary（引导器按 nt&0xC0==0xC0 判断）
+    # 内核 exfat.cpp 只认精确的 0xC1（EXFAT_NAME），不认 0xC0|n 的变体
+    buf[off] = 0xC1
     buf[off + 1] = n
     for i in range(min(15, n)):
         struct.pack_into("<H", buf, off + 2 + 2 * i, ch[2 * i] | (ch[2 * i + 1] << 8))
     return off + 32
 
 
-def build(kern):
+APP = os.path.join(ROOT, "kernel", "user", "app.elf")
+
+
+def build(kern, app=None):
     # 簇分配：2 = 根目录，3 = HELLO.TXT，4.. = KERNEL.BIN
     n_kern = (len(kern) + CLUSTER - 1) // CLUSTER
-    cluster_count = n_kern + 4
+    n_app = (len(app) + CLUSTER - 1) // CLUSTER if app else 0
+    cluster_count = n_kern + n_app + 4
     # 卷长 = 簇堆起始扇区 + 簇堆本身（簇大小 512B → 1 簇 = 1 扇区）。
     # 注意：上限 256KB 是对"整个镜像"（含 MBR + 分区前缀）而言的，别把前缀漏算。
     vol_sectors = HEAP + cluster_count
@@ -75,7 +86,13 @@ def build(kern):
     struct.pack_into("<I", bpb, 0x5C, cluster_count)
     struct.pack_into("<I", bpb, 0x60, 2)             # 根目录簇号
     struct.pack_into("<Q", bpb, 0x64, 0x12345678)
-    bpb[0x72] = 0                         # spc_shift = 0 → 簇 = 512B
+    # exFAT 规范：0x6C = bps_shift（512B → 9）、0x6D = spc_shift（1 扇区/簇 → 0）
+    # 以前只写了自造的 0x72/0x73，内核按规范读 0x6C 得 0 → 1<<0 = 1 字节/扇区，
+    # 簇大小全错，写文件必崩。
+    bpb[0x6C] = 9                         # bytes-per-sector shift → 512
+    bpb[0x6D] = 0                         # sectors-per-cluster shift → 1
+    bpb[0x6E] = 1                         # number of FATs
+    bpb[0x72] = 0                         # drive select（旧字段，保留）
     bpb[0x73] = 1
     lbl = "WINDOX".encode("utf-16le")
     bpb[0x88:0x88 + len(lbl)] = lbl
@@ -86,6 +103,9 @@ def build(kern):
 
     fat = bytearray(FAT_LEN * 512)
     used = {0, 1, 2, 3} | {4 + i for i in range(n_kern)}
+    app_clu0 = 4 + n_kern
+    if app:
+        used |= {app_clu0 + i for i in range(n_app)}
     for c in used:
         fat[c // 8] |= 1 << (c % 8)
     img += fat
@@ -95,9 +115,19 @@ def build(kern):
     root = bytearray(CLUSTER)
     name_entry(root, file_entry(root, 0x00, len(hello), CLUSTER, 3) + 32, "HELLO.TXT")
     name_entry(root, file_entry(root, 0x60, len(kern), len(kern), 4) + 32, "KERNEL.BIN")
+    # APP.BIN（可选）：从盘上加载的用户程序（ELF/PE）。放在 KERNEL.BIN 之后
+    app_clu = 0
+    if app:
+        app_clu = 4 + n_kern
+        # 每个条目组占 0x60：HELLO.TXT @0x00、KERNEL.BIN @0x60、APP.BIN @0xC0
+        app_off = 0xC0
+        root[app_off:app_off + 0x60] = b"\x00" * 0x60          # 清干净，防止和前一组重叠
+        name_entry(root, file_entry(root, app_off, len(app), len(app), app_clu) + 32, "APP.BIN")
     img += root
     img += hello.ljust(CLUSTER, b"\x00")
     img += kern
+    if app:
+        img += app
     while len(img) < vol_sectors * 512:
         img += b"\x00" * 512
 
@@ -114,7 +144,11 @@ def main():
         print(f"[mkmemdisk] 找不到 {KERN} —— 先跑 build.bat 编译内核")
         return 1
     kern = open(KERN, "rb").read()
-    image = build(kern)
+    app = None
+    if os.path.exists(APP):
+        app = open(APP, "rb").read()
+        print(f"[mkmemdisk] APP.BIN {len(app)} B")
+    image = build(kern, app)
     size = len(image)
     print(f"[mkmemdisk] KERNEL.BIN {len(kern)} B → memdisk.img {size} B ({size/1024:.1f} KB)")
     if size > LIMIT:

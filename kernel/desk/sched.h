@@ -12,16 +12,20 @@
 #pragma once
 #include "../boot/types.h"
 #include "../sys/serial.h"
+#include "page.h"
 
 #define SCHED_MAX    8
-#define SCHED_STACK  8192
+#define SCHED_STACK_PAGES_DEFAULT 4     /* 默认 4 页 = 16KB */
+#define SCHED_STACK_PAGES_MAX     1024  /* 上限 4MB（1024 页）*/
+#define TASK_NAME_MAX 32
 
 struct Task {
     u64  rsp;        /* 保存的栈指针 */
-    u8  *stack;      /* 栈底（sched_create 分配）*/
+    u8  *stack;      /* 栈底（page_alloc 分配）*/
+    u32  stack_pages;/* 这条栈占了几页（归还时用，不能写死）*/
     int  state;      /* 0=free 1=ready 2=running */
     u32  pid;
-    const char *name;
+    char name[TASK_NAME_MAX];   /* 名字副本（调用方的字符串随时可能失效）*/
 };
 
 static Task g_tasks[SCHED_MAX];
@@ -54,30 +58,60 @@ static void __attribute__((naked)) sched_switch(u64 *save, u64 next) {
 static void sched_init(void) {
     for (int i = 0; i < SCHED_MAX; i++) {
         g_tasks[i].state = 0; g_tasks[i].rsp = 0;
-        g_tasks[i].stack = 0; g_tasks[i].name = 0; g_tasks[i].pid = 0;
+        g_tasks[i].stack = 0; g_tasks[i].stack_pages = 0;
+        g_tasks[i].name[0] = 0; g_tasks[i].pid = 0;
     }
     /* task 0 = main：rsp 在第一次 yield 时填 */
     g_tasks[0].state = 2;
-    g_tasks[0].name = "main";
+    { int k = 0; const char *nm = "main"; while (nm[k] && k < TASK_NAME_MAX-1) { g_tasks[0].name[k] = nm[k]; k++; } g_tasks[0].name[k] = 0; }
     g_tasks[0].pid = 0;
     g_cur = 0;
     g_sched_ready = 1;
 }
 
-/* 建任务：返回 pid（0 = 失败）*/
-static u32 sched_create(void (*entry)(void), const char *name) {
-    if (!g_sched_ready) return 0;
-    static u8 stacks[(SCHED_MAX - 1) * SCHED_STACK] __attribute__((aligned(16)));
+/* 建任务（可指定栈页数）。返回 pid；失败返回 SCHED_CREATE_FAIL。
+   返回值选 u32 是因为 pid_t 是 u32；0 也可能是合法 pid（main），
+   所以失败值用 0xFFFFFFFF，调用方判 == SCHED_CREATE_FAIL 即可。 */
+#define SCHED_CREATE_FAIL 0xFFFFFFFFu
+
+static u32 sched_create_ex(void (*entry)(void), const char *name, u32 stack_pages) {
+    if (!g_sched_ready || !entry) return SCHED_CREATE_FAIL;
+    /* 参数校验：0 页 / 超上限 一律拒绝（否则 page_alloc 内部会溢出或卡死）*/
+    if (stack_pages == 0 || stack_pages > SCHED_STACK_PAGES_MAX) {
+        char db[72]; ksprintf(db, "[SCHED] bad stack_pages=%d\n", (int)stack_pages);
+        out_file_str(db);
+        return SCHED_CREATE_FAIL;
+    }
     for (int i = 1; i < SCHED_MAX; i++) {
         if (g_tasks[i].state != 0) continue;
         Task *t = &g_tasks[i];
-        t->stack = stacks + (i - 1) * SCHED_STACK;
-        t->name = name;
+
+        /* ① 先分配栈（失败就直接返回，槽位还没动，不需要回滚）*/
+        u8 *stk = (u8*)page_alloc(stack_pages);
+        if (!stk) {
+            char db[96]; ksprintf(db, "[SCHED] stack alloc FAIL %d pages for %s\n",
+                                  (int)stack_pages, name ? name : "?");
+            out_file_str(db);
+            return SCHED_CREATE_FAIL;
+        }
+
+        /* ② 名字截断拷贝（不 strcpy 整个串）*/
+        int k = 0;
+        if (name) { while (name[k] && k < TASK_NAME_MAX - 1) { t->name[k] = name[k]; k++; } }
+        t->name[k] = 0;
+
+        /* ③ 填字段（到这里不会失败了）*/
+        t->stack = stk;
+        t->stack_pages = stack_pages;
         t->pid = pid_alloc();
         t->state = 1;
-        /* 栈帧（从低到高）：r15 r14 r13 r12 rbp rbx ret —— 与 sched_switch 的 pop 对应 */
-        u64 *sp = (u64*)(t->stack + SCHED_STACK);
-        *(--sp) = (u64)entry;   /* ret 目标 */
+
+        /* ④ 栈帧（从低到高）：r15 r14 r13 r12 rbp rbx ret —— 与 sched_switch 的 pop 对应
+              ABI 要求：进函数时 rsp % 16 == 8（call 压了 8 字节返回地址）。
+              这里栈顶是 16 对齐的，压 7 个 u64 = 56 字节 → rsp = top-56，
+              top 是 16 对齐 → top-56 ≡ 8 (mod 16) ✓ 正好符合"ret 到了函数入口"。*/
+        u64 *sp = (u64*)((u64)stk + (u64)stack_pages * 4096);
+        *(--sp) = (u64)entry;   /* ret 目标 —— 弹到这里就等于 call 进来了 */
         *(--sp) = 0;            /* rbx */
         *(--sp) = 0;            /* rbp */
         *(--sp) = 0;            /* r12 */
@@ -85,9 +119,18 @@ static u32 sched_create(void (*entry)(void), const char *name) {
         *(--sp) = 0;            /* r14 */
         *(--sp) = 0;            /* r15 */
         t->rsp = (u64)sp;
+
+        { char db[96]; ksprintf(db, "[SCHED] created %s pid=%d stack=%lx %d pages\n",
+                                t->name, (int)t->pid, (u32)(u64)stk, (int)stack_pages);
+          out_file_str(db); }
         return t->pid;
     }
-    return 0;
+    return SCHED_CREATE_FAIL;   /* 没空槽 */
+}
+
+/* 兼容旧调用点：默认 4 页 */
+static u32 sched_create(void (*entry)(void), const char *name) {
+    return sched_create_ex(entry, name, SCHED_STACK_PAGES_DEFAULT);
 }
 
 /* 让出 CPU：优先给下一个 ready 任务，没有就回 main */
@@ -115,7 +158,11 @@ static void sched_yield(void) {
 /* 任务结束：标记 free 并让出（不会返回）*/
 static void sched_exit(void) {
     int me = g_cur;
-    if (me > 0) g_tasks[me].state = 0;
+    if (me > 0) {
+        g_tasks[me].state = 0;
+        /* 栈不能在这里 free —— 我们还站在这条栈上执行。
+           留给下一次 sched_create 复用，或由 sched_kill 回收。 */
+    }
     sched_yield();
     for (;;) __asm__ volatile("hlt");   /* 理论上到不了 */
 }
@@ -125,6 +172,14 @@ static int sched_kill(u32 pid) {
     for (int i = 1; i < SCHED_MAX; i++) {
         if (g_tasks[i].pid != pid || g_tasks[i].state == 0) continue;
         g_tasks[i].state = 0;              /* 不再被调度 */
+        if (g_tasks[i].stack) {            /* 归还动态栈（用记录的实际页数）*/
+            page_free(g_tasks[i].stack, g_tasks[i].stack_pages);
+            g_tasks[i].stack = 0;
+            g_tasks[i].stack_pages = 0;
+        }
+        g_tasks[i].rsp = 0;
+        g_tasks[i].pid = 0;
+        g_tasks[i].name[0] = 0;
         return 0;
     }
     return -1;

@@ -143,9 +143,11 @@ fn exfat_find_kern(img: *const u8, total: usize) -> (usize, usize) {
             // 文件: 32B file + 32B stream + Name entries
             let stream = off + 32;
             let st = b[stream];
-            if st & 0x7f == 0x05 {  // 0x85 stream
+            /* 流扩展条目 = 0xC0（exFAT 规范）；首簇 @+20、数据长度 @+24。
+               以前这里按 0x85 找、首簇读 @+16——那是不对的，和内核 exfat.cpp 不一致。 */
+            if st == 0xC0 {
                 let dl = u64::from_le_bytes(b[stream+24..stream+32].try_into().unwrap()) as usize;
-                let fc = u32::from_le_bytes([b[stream+16],b[stream+17],b[stream+18],b[stream+19]]) as usize;
+                let fc = u32::from_le_bytes([b[stream+20],b[stream+21],b[stream+22],b[stream+23]]) as usize;
                 // name at stream+32 (first Name entry 0xC0|n)
                 let ne = off + 64;
                 let nt = b[ne];
@@ -174,6 +176,177 @@ fn exfat_find_kern(img: *const u8, total: usize) -> (usize, usize) {
     (0,0)
 }
 
+/* ── 崩溃黑匣子：UEFI 阶段读 CRASH.TXT，画出来，等按键继续 ──
+   字体：8x8 点阵只做可打印 ASCII 的"骨架"，够看清错误码/RIP。
+   ConIn 用 WaitForKey 等一次按键（不设超时——用户要看清楚）。 */
+/* 5x7 简笔字模（仅覆盖 CRASH.TXT 出现的字符集：A-Z 0-9 和符号），
+   每个字符 7 行，每行 5 位（bit4..bit0）。不认识的字画方框。 */
+fn glyph(c: u8) -> [u8; 7] {
+    match c {
+        b'0' => [0b01110,0b10001,0b10011,0b10101,0b11001,0b10001,0b01110],
+        b'1' => [0b00100,0b01100,0b00100,0b00100,0b00100,0b00100,0b01110],
+        b'2' => [0b01110,0b10001,0b00001,0b00010,0b00100,0b01000,0b11111],
+        b'3' => [0b11111,0b00010,0b00100,0b00010,0b00001,0b10001,0b01110],
+        b'4' => [0b00010,0b00110,0b01010,0b10010,0b11111,0b00010,0b00010],
+        b'5' => [0b11111,0b10000,0b11110,0b00001,0b00001,0b10001,0b01110],
+        b'6' => [0b00110,0b01000,0b10000,0b11110,0b10001,0b10001,0b01110],
+        b'7' => [0b11111,0b00001,0b00010,0b00100,0b01000,0b01000,0b01000],
+        b'8' => [0b01110,0b10001,0b10001,0b01110,0b10001,0b10001,0b01110],
+        b'9' => [0b01110,0b10001,0b10001,0b01111,0b00001,0b00010,0b01100],
+        b'A' => [0b01110,0b10001,0b10001,0b11111,0b10001,0b10001,0b10001],
+        b'B' => [0b11110,0b10001,0b10001,0b11110,0b10001,0b10001,0b11110],
+        b'C' => [0b01110,0b10001,0b10000,0b10000,0b10000,0b10001,0b01110],
+        b'D' => [0b11110,0b10001,0b10001,0b10001,0b10001,0b10001,0b11110],
+        b'E' => [0b11111,0b10000,0b10000,0b11110,0b10000,0b10000,0b11111],
+        b'F' => [0b11111,0b10000,0b10000,0b11110,0b10000,0b10000,0b10000],
+        b'G' => [0b01110,0b10001,0b10000,0b10111,0b10001,0b10001,0b01111],
+        b'H' => [0b10001,0b10001,0b10001,0b11111,0b10001,0b10001,0b10001],
+        b'I' => [0b01110,0b00100,0b00100,0b00100,0b00100,0b00100,0b01110],
+        b'J' => [0b00111,0b00010,0b00010,0b00010,0b00010,0b10010,0b01100],
+        b'K' => [0b10001,0b10010,0b10100,0b11000,0b10100,0b10010,0b10001],
+        b'L' => [0b10000,0b10000,0b10000,0b10000,0b10000,0b10000,0b11111],
+        b'M' => [0b10001,0b11011,0b10101,0b10101,0b10001,0b10001,0b10001],
+        b'N' => [0b10001,0b11001,0b10101,0b10011,0b10001,0b10001,0b10001],
+        b'O' => [0b01110,0b10001,0b10001,0b10001,0b10001,0b10001,0b01110],
+        b'P' => [0b11110,0b10001,0b10001,0b11110,0b10000,0b10000,0b10000],
+        b'Q' => [0b01110,0b10001,0b10001,0b10001,0b10101,0b10010,0b01101],
+        b'R' => [0b11110,0b10001,0b10001,0b11110,0b10100,0b10010,0b10001],
+        b'S' => [0b01111,0b10000,0b10000,0b01110,0b00001,0b00001,0b11110],
+        b'T' => [0b11111,0b00100,0b00100,0b00100,0b00100,0b00100,0b00100],
+        b'U' => [0b10001,0b10001,0b10001,0b10001,0b10001,0b10001,0b01110],
+        b'V' => [0b10001,0b10001,0b10001,0b10001,0b10001,0b01010,0b00100],
+        b'W' => [0b10001,0b10001,0b10001,0b10101,0b10101,0b11011,0b10001],
+        b'X' => [0b10001,0b10001,0b01010,0b00100,0b01010,0b10001,0b10001],
+        b'Y' => [0b10001,0b10001,0b01010,0b00100,0b00100,0b00100,0b00100],
+        b'Z' => [0b11111,0b00001,0b00010,0b00100,0b01000,0b10000,0b11111],
+        b'a' => [0b00000,0b00000,0b01110,0b00001,0b01111,0b10001,0b01111],
+        b'b' => [0b10000,0b10000,0b10110,0b11001,0b10001,0b10001,0b11110],
+        b'c' => [0b00000,0b00000,0b01110,0b10000,0b10000,0b10001,0b01110],
+        b'd' => [0b00001,0b00001,0b01101,0b10011,0b10001,0b10001,0b01111],
+        b'e' => [0b00000,0b00000,0b01110,0b10001,0b11111,0b10000,0b01110],
+        b'f' => [0b00110,0b01001,0b01000,0b11100,0b01000,0b01000,0b01000],
+        b'g' => [0b00000,0b01111,0b10001,0b10001,0b01111,0b00001,0b01110],
+        b'h' => [0b10000,0b10000,0b10110,0b11001,0b10001,0b10001,0b10001],
+        b'i' => [0b00100,0b00000,0b01100,0b00100,0b00100,0b00100,0b01110],
+        b'j' => [0b00010,0b00000,0b00110,0b00010,0b00010,0b10010,0b01100],
+        b'k' => [0b10000,0b10000,0b10010,0b10100,0b11000,0b10100,0b10010],
+        b'l' => [0b01100,0b00100,0b00100,0b00100,0b00100,0b00100,0b01110],
+        b'm' => [0b00000,0b00000,0b11010,0b10101,0b10101,0b10001,0b10001],
+        b'n' => [0b00000,0b00000,0b10110,0b11001,0b10001,0b10001,0b10001],
+        b'o' => [0b00000,0b00000,0b01110,0b10001,0b10001,0b10001,0b01110],
+        b'p' => [0b00000,0b11110,0b10001,0b10001,0b11110,0b10000,0b10000],
+        b'q' => [0b00000,0b01101,0b10011,0b10001,0b01111,0b00001,0b00001],
+        b'r' => [0b00000,0b00000,0b10110,0b11001,0b10000,0b10000,0b10000],
+        b's' => [0b00000,0b00000,0b01111,0b10000,0b01110,0b00001,0b11110],
+        b't' => [0b01000,0b01000,0b11100,0b01000,0b01000,0b01001,0b00110],
+        b'u' => [0b00000,0b00000,0b10001,0b10001,0b10001,0b10011,0b01101],
+        b'v' => [0b00000,0b00000,0b10001,0b10001,0b10001,0b01010,0b00100],
+        b'w' => [0b00000,0b00000,0b10001,0b10001,0b10101,0b10101,0b01010],
+        b'x' => [0b00000,0b00000,0b10001,0b01010,0b00100,0b01010,0b10001],
+        b'y' => [0b00000,0b10001,0b10001,0b10001,0b01111,0b00001,0b01110],
+        b'z' => [0b00000,0b00000,0b11111,0b00010,0b00100,0b01000,0b11111],
+        b' ' => [0; 7],
+        b'+' => [0b00000,0b00100,0b00100,0b11111,0b00100,0b00100,0b00000],
+        b'-' => [0b00000,0b00000,0b00000,0b11111,0b00000,0b00000,0b00000],
+        b'=' => [0b00000,0b11111,0b00000,0b11111,0b00000,0b00000,0b00000],
+        b'.' => [0b00000,0b00000,0b00000,0b00000,0b00000,0b01100,0b01100],
+        b',' => [0b00000,0b00000,0b00000,0b00000,0b01100,0b00100,0b01000],
+        b':' => [0b00000,0b01100,0b01100,0b00000,0b01100,0b01100,0b00000],
+        b'/' => [0b00001,0b00010,0b00010,0b00100,0b01000,0b01000,0b10000],
+        b'_' => [0b00000,0b00000,0b00000,0b00000,0b00000,0b00000,0b11111],
+        b'(' => [0b00010,0b00100,0b01000,0b01000,0b01000,0b00100,0b00010],
+        b')' => [0b01000,0b00100,0b00010,0b00010,0b00010,0b00100,0b01000],
+        b'[' => [0b01110,0b01000,0b01000,0b01000,0b01000,0b01000,0b01110],
+        b']' => [0b01110,0b00010,0b00010,0b00010,0b00010,0b00010,0b01110],
+        b'>' => [0b10000,0b01000,0b00100,0b00010,0b00100,0b01000,0b10000],
+        b'<' => [0b00001,0b00010,0b00100,0b01000,0b00100,0b00010,0b00001],
+        _ => [0b11111,0b10001,0b10001,0b10001,0b10001,0b10001,0b11111],
+    }
+}
+
+fn draw_char(fbp: *mut u32, s: usize, x: usize, y: usize, c: u8, scale: usize, color: u32) {
+    let g = glyph(c);
+    for row in 0..7 {
+        let bits = g[row];
+        for col in 0..5 {
+            if (bits >> (4 - col)) & 1 == 1 {
+                for sy in 0..scale { for sx in 0..scale {
+                    unsafe { *fbp.add((y + row*scale + sy)*s + x + col*scale + sx) = color; }
+                } }
+            }
+        }
+    }
+}
+
+fn crash_show(fb: usize, stride: u32, hr: u32, vr: u32, buf: &[u8]) {
+    let fbp = fb as *mut u32; let s = (stride/4) as usize;
+    let w = hr as usize; let h = vr as usize;
+    let scale = 2usize;
+    /* 清屏 + 顶部红条 */
+    for y in 0..h { for x in 0..w { unsafe { *fbp.add(y*s+x) = 0x00000000; } } }
+    for y in 0..32 { for x in 0..w { unsafe { *fbp.add(y*s+x) = 0x00A02020; } } }
+    let mut y = 60usize;
+    let mut x = 60usize;
+    for &b in buf {
+        if b == 0 { break; }
+        if b == 0x0A { y += 10*scale; x = 60; continue; }
+        if x + 6*scale >= w - 40 { y += 10*scale; x = 60; }
+        if y > h.saturating_sub(120) { break; }
+        if b >= 0x20 { draw_char(fbp, s, x, y, b, scale, 0x00FFFFFF); }
+        x += 6*scale;
+    }
+    /* 底部提示 "press any key to continue booting" */
+    let py = h.saturating_sub(80);
+    let msg = b"press any key to continue booting";
+    let mut px = 60usize;
+    for &c in msg.iter() { draw_char(fbp, s, px, py, c, scale, 0x00FFFF80); px += 6*scale; }
+}
+
+
+/* ── 读 CRASH.TXT（走 UEFI 文件系统；文件不存在返回 0）── */
+fn read_crash(st: usize, bs: usize, devh: usize, out: *mut u8, max: usize, name: &[u16]) -> usize {
+    let fs_guid: [u8;16] = [0x22,0x5b,0x4e,0x96,0x59,0x64,0xd2,0x11,0x8e,0x39,0x00,0xa0,0xc9,0x69,0x72,0x3b];
+    let mut fs: *mut u8 = core::ptr::null_mut();
+    let mut lr = 0xFFFF_FFFFusize;
+    if devh != 0 { lr = handle_proto(bs, devh, &fs_guid, &mut fs); }
+    if lr != 0 || fs.is_null() { lr = loc_proto(st, bs, &fs_guid, &mut fs); }
+    if lr != 0 || fs.is_null() { return 0; }
+    let ov: unsafe extern "efiapi" fn(*mut u8,*mut *mut u8)->usize =
+        unsafe { core::mem::transmute(*((fs as *const u8).add(8) as *const *const u8)) };
+    let mut root: *mut u8 = core::ptr::null_mut();
+    if unsafe { ov(fs, &mut root) } != 0 || root.is_null() { return 0; }
+    read_file(root, name, out, max)
+}
+
+/* ── 等一次按键（ConIn.WaitForKey）；ConIn 在 SystemTable+0x30 ── */
+fn wait_key(st: usize, _bs: usize) {
+    let conin = unsafe { *((st as *const u8).add(0x30) as *const *const u8) };
+    if conin.is_null() { return; }
+    let wfk: unsafe extern "efiapi" fn(*mut u8,*mut usize)->usize =
+        unsafe { core::mem::transmute(*((conin as *const u8).add(0x10) as *const *const u8)) };
+    let mut idx: usize = 0;
+    unsafe { wfk(conin as *mut u8, &mut idx); }
+    uinfo("key pressed");
+}
+
+/* 读文件（通用版）：root 上打开 name，读到 out（最多 max），返回长度 */
+fn read_file(root: *mut u8, name: &[u16], out: *mut u8, max: usize) -> usize {
+    let open: unsafe extern "efiapi" fn(*mut u8,*mut *mut u8,*const u16,u64,u64)->usize =
+        unsafe { core::mem::transmute(*((root as *const u8).add(8) as *const *const u8)) };
+    let mut file: *mut u8 = core::ptr::null_mut();
+    let opr = unsafe { open(root, &mut file, name.as_ptr(), 1, 0) };
+    if opr != 0 || file.is_null() { return 0; }
+    let read: unsafe extern "efiapi" fn(*mut u8,*mut usize,*mut u8)->usize =
+        unsafe { core::mem::transmute(*((file as *const u8).add(32) as *const *const u8)) };
+    let mut sz = max;
+    let rr = unsafe { read(file, &mut sz, out) };
+    let close: unsafe extern "efiapi" fn(*mut u8)->usize =
+        unsafe { core::mem::transmute(*((file as *const u8).add(16) as *const *const u8)) };
+    unsafe { close(file); }
+    if rr != 0 { return 0; }
+    sz
+}
+
 fn bsod(fb: usize, stride: u32, hr: u32, vr: u32) -> ! {
     ucrit("Operating System not found.");
     let fb = fb as *mut u32; let s32 = (stride/4) as usize;
@@ -189,7 +362,8 @@ struct BootInfo { fb_base: usize, fb_size: usize, hr: u32, vr: u32, stride: u32,
                    /* ── 引导盘位置（UEFI 给的，不是猜的）── */
                    ctrl_kind: u32, pci_addr: u32, part_lba: u32, part_size: u32, ata_ch: u32, ata_dv: u32,
                    /* ── 动态堆：UEFI 分配的 EfiLoaderData 区，内核页分配器直接用 ── */
-                   heap_base: usize, heap_size: usize }
+                   heap_base: usize, heap_size: usize,
+                   }
 
 /* 全局存 SystemTable / ImageHandle——naked 入口存（rdx / rcx）——start_kernel 读——
    绕过 LLVM 寄存器传递（#GP 根因）。rcx 必须存：ExitBootServices 第一个参数就是它 */
@@ -313,6 +487,18 @@ fn start_kernel() -> ! {
     unsafe { ap(0,2,mb_total>>12,&mut mb_buf); }
     uinfo_hex("mb buf", mb_buf);
     if mb_buf == 0 { ucrit("memdisk alloc fail"); bsod(mode.fb, stride, hr, vr); }
+    /* ── 崩溃黑匣子：先试 ESP 上的 CRASH.TXT（文件），再试裸扇区（内核兜底写的） ── */
+    {
+        let mut cb = [0u8; 2048];
+        let cn: [u16;11] = [0x43,0x52,0x41,0x53,0x48,0x2e,0x54,0x58,0x54, 0, 0];  /* "CRASH.TXT" */
+        let n = read_crash(st, bs as usize, devh, cb.as_mut_ptr(), cb.len(), &cn);
+        if n > 0 {
+            uinfo_hex("CRASH.TXT len", n);
+            crash_show(mode.fb, stride, hr, vr, &cb[..n]);
+            uinfo("CRASH shown, waiting for key...");
+            wait_key(st, bs as usize);
+        }
+    }
     let md_sz = read_memdisk(st, bs as usize, devh, mb_buf as *mut u8, mb_total);
     if md_sz == 0 { ucrit("memdisk read fail"); bsod(mode.fb, stride, hr, vr); }
     let (kern_src, kern_len) = exfat_find_kern(mb_buf as *const u8, md_sz);

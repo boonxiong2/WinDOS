@@ -75,6 +75,12 @@ static int sec_wr(u32 lba, u32 cnt, const u8 *buf) {
    控制器类型 / 通道 / 盘位 / 分区起始 LBA——内核不再猜盘、不再暴力试 4 个位置。
    未设置或类型不支持时，回退到原来的暴力探测。 */
 static int g_dev_forced = 0;
+void exfat_get_dev(int *ch, int *dv, u32 *part_lba) {
+    if (ch) *ch = g_ch;
+    if (dv) *dv = g_dv;
+    if (part_lba) *part_lba = g_part_lba;
+}
+
 void exfat_set_dev(u32 ctrl_kind, u32 ch, u32 dv, u32 part_lba, u32 part_size) {
     (void)part_size;
     if (ctrl_kind == 1 && ch <= 1 && dv <= 1 && part_lba != 0) {  /* 1 = ATA/IDE（端口 0x1F0/0x170）*/
@@ -469,10 +475,11 @@ int exfat_init(void)
         if (!found) return -8;      /* NVMe 上没 exFAT 卷（空白盘） */
     }
     if (g_dev_forced) {
-        /* UEFI 给的位置：只验这一个点（读分区引导扇区确认 EXFAT 签名）*/
+        /* UEFI 给的位置：只验这一个点（读分区引导扇区确认 EXFAT 签名）
+           注意：exFAT 的引导扇区是 VBR，规范不要求 0xAA55 尾签名
+           （我们自己的 mkmemdisk.py 就没写），所以只查 "EXFAT   " 标识。 */
         if (ide_read_sector(g_ch, g_dv, g_part_lba, 1, buf) == 0
-            && buf[3]=='E'&&buf[4]=='X'&&buf[5]=='F'&&buf[6]=='A'&&buf[7]=='T'
-            && buf[510]==0x55 && buf[511]==0xAA) found = 1;
+            && buf[3]=='E'&&buf[4]=='X'&&buf[5]=='F'&&buf[6]=='A'&&buf[7]=='T') found = 1;
         else return -7;   /* 位置已知但验不过——不再瞎试其它盘位（错盘比慢更糟）*/
     }
     for (int ch = 0; ch <= 1 && !found; ch++) {

@@ -5,16 +5,10 @@
  * 图层系统见 window.h（原版 haribote sheet.c 移植）
  * 鼠标处理见 sys/isr.h（isr2c 中断内直接处理）
  * ============================================================ */
+#include "WinDOS.h"
 #include "sys/stdkern.h"
-#include "sys/draw.h"    /* 带裁剪的 fill/blit/text（防越界写）+ 哨兵自检 */
-#include "sys/panic.h"
-#include "build_info.h"   /* build.bat 生成——编译时间戳 */
-#include "fs/exfat.h"
-#include "fs/ata.h"     /* ATA PIO 真盘读写（引导盘位置来自 BootInfo）*/
-#include "fs/nvme.h"
-#include "desk/page.h"   /* 页分配器（4KB 对齐 + 物理连续的页，给 DMA/页表/NVMe 队列用）*/
-#include "sys/logdisk.h"
-#include "desk/sched.h"   /* 协作式轮转调度（13 接上）*/
+#include "sys/winslot.h"   /* struct WinSlot（必须早于 g_wins 数组声明和 sizeof）*/
+
 
 NVMeDev g_nvme;   /* nvme.h 里是 extern：全部 .cpp 共用这一份 */
 volatile u64 *g_iosq = 0;
@@ -146,6 +140,17 @@ static void draw_win(u32 *buf, int w, int h, const char *title) {
 
 /* s = UI 缩放（1=原尺寸；FHD 下用 UI_SCALE=2：标题栏/关闭钮/标题字一起放大）
    注：阴影带宽 SHADOW 不缩放（它同时被光标/拖拽/刷新联动引用，改动面太大） */
+/* 绘制时的"当前窗口是否活动"——draw_win_shadow 用它决定标题颜色。
+   用全局而不是加参数：调用点太多（登录窗/演示窗/CreateWindow/win_redraw）。*/
+static u32 g_draw_active = 1;
+/* 登录窗口是否活动（非活动时：标题灰、不显示光标、不接受键盘输入）*/
+u32 g_login_active = 1;
+/* 输入框是否聚焦：只有点在输入框区域内才为 1（点窗口别处不显示光标）*/
+u32 g_login_focus_edit = 0;
+/* 登录输入缓冲（原来是 _start 的局部 static，login_set_active 也要访问 → 提到文件作用域）*/
+char login_buf[32];
+int  login_len = 0;
+
 static void draw_win_shadow(u32 *buf, int w, int h, const char *title, int s, u32 chrome) {
     int W = w + 2 * SHADOW, H = h + 2 * SHADOW;
     /* 内容区 + 标题栏：全部走带裁剪的矩形填充（原来手写循环——越界就踩别的全局变量） */
@@ -154,7 +159,9 @@ static void draw_win_shadow(u32 *buf, int w, int h, const char *title, int s, u3
     fill_rect_c(buf, W, W, H, SHADOW, SHADOW, w, 2 * s, 0x00404040);             /* 标题栏上边框 */
     fill_rect_c(buf, W, W, H, SHADOW, SHADOW, 2 * s, 24 * s, 0x00404040);        /* 左边框 */
     fill_rect_c(buf, W, W, H, SHADOW + w - 2 * s, SHADOW, 2 * s, 24 * s, 0x00404040);  /* 右边框 */
-    put_str_cs(buf, W, W, H, 5 * s + SHADOW, 4 * s + SHADOW, title, 0x00000000, s);    /* 标题字（带裁剪+缩放）*/
+    /* 标题字：活动窗口黑字，非活动灰字（Inactive 状态）*/
+    put_str_cs(buf, W, W, H, 5 * s + SHADOW, 4 * s + SHADOW, title,
+               g_draw_active ? 0x00000000 : 0x00808080, s);
     for (int y = 0; y < 14 * s; y++)
         for (int x = 0; x < 16 * s; x++) {
             int px = w - 21 * s + x + SHADOW, py = 5 * s + y + SHADOW;
@@ -267,18 +274,8 @@ MP g_m; int g_mx, g_my; struct SHEET *g_cur_sht;
    任务栏在 back_buf 底部 40px；每个窗口一个按钮（140x26）。
    最小化 = sheet_updown(sht, -1)（图层隐藏，缓冲保留）；
    还原 = 重新 updown 到 top，再把光标顶回 top。 */
-struct WinSlot {
-    struct SHEET *sht;      /* 0 = 当前不在合成链里（最小化/已移除）*/
-    u32 *buf; int bw, bh; u32 col_inv;
-    int x, y;               /* 最近一次位置（还原用）*/
-    int maxed;              /* 是否最大化 */
-    struct SHEET *maxsht;   /* 最大化用的独立图层 */
-    u32 *maxbuf; u32 maxbuf_pages;   /* 最大化缓冲（来自动态堆）*/
-    const char *title; int min;
-    u32 chrome;             /* 1=可关闭 2=可最小化 4=可最大化 */
-};
-static struct WinSlot g_wins[4];
-static int g_wincnt = 0;
+struct WinSlot g_wins[MAX_WINS];
+int g_wincnt = 0;
 static u32 *g_backfb = 0;
 static struct SHEET *g_back_sht = 0;   /* 任务栏条刷新用（只刷底部 40px）*/
 static int g_hr2 = 0, g_vr2 = 0;
@@ -403,21 +400,103 @@ static u32 win_chrome_of(struct SHEET *s) {
 }
 
 /* 按当前 chrome 重画标题栏（SysAPI 改完标志后调用）*/
+/* 把 idx 设为唯一的活动窗口：其它窗口取消激活并重画（标题变灰）。
+   tick 记录激活时刻，GetActiveWindow 用它挑"最近激活"的那个。 */
+/* 重画登录输入框那一块（清残光标 + 画当前内容和光标）。
+   只碰输入框区域，不碰整窗——整窗重画在 TCG 下太慢。 */
+void login_repaint_edit(void) {
+    extern struct SHEET *g_login_sht;
+    if (!g_login_sht) return;
+    for (int i = 0; i < g_wincnt; i++) {
+        if (g_wins[i].sht != g_login_sht) continue;
+        fill_rect_c(g_wins[i].buf, LOGIN_W+2*SHADOW, LOGIN_W+2*SHADOW, LOGIN_H+2*SHADOW,
+                    LOGIN_BX+SHADOW, LOGIN_BY+SHADOW, LOGIN_BW, LOGIN_BH, 0x00101010);
+        char l[40]; int n = 0;
+        while (n < 31 && login_buf[n]) { l[n] = login_buf[n]; n++; }
+        int show_cur = g_login_active && g_login_focus_edit && (((g_ticks / 50) & 1) == 0);
+        if (show_cur) { l[n] = '|'; l[n+1] = 0; } else l[n] = 0;
+        if (n > 0 || show_cur)
+            put_str_cs(g_wins[i].buf, LOGIN_W+2*SHADOW, LOGIN_W+2*SHADOW, LOGIN_H+2*SHADOW,
+                       LOGIN_BX+8+SHADOW, LOGIN_BY+SHADOW+4, l,
+                       g_login_active ? 0x00FFFFFF : 0x00808080, UI_SCALE);
+        io_cli();
+        sheet_refresh(g_login_sht, LOGIN_BX-8+SHADOW, LOGIN_BY-8+SHADOW,
+                      LOGIN_BX+LOGIN_BW+8+SHADOW, LOGIN_BY+LOGIN_BH+8+SHADOW);
+        io_sti();
+        break;
+    }
+}
+
+/* 设置登录窗口的激活状态：只重画**标题文字那一小块**。
+   开销：文字区域 ~144×32 像素，比整窗（107,744）小 20 倍，不会卡。
+   不碰阴影（阴影在窗口外围，跟标题栏无关），所以不会叠加。 */
+void login_set_active(int on) {
+    extern struct SHEET *g_login_sht;
+    if (!g_login_sht) return;
+    g_login_active = (u32)on;
+    if (on == 0) g_login_focus_edit = 0;
+
+    for (int i = 0; i < g_wincnt; i++) {
+        if (g_wins[i].sht != g_login_sht) continue;
+        u32 *b = g_wins[i].buf;
+        int W = LOGIN_W + 2*SHADOW, H = LOGIN_H + 2*SHADOW;
+        /* 标题栏上实际画的是 "WinDOS Login"；而 w->title 是 "Login"（任务栏按钮用）。
+           两者不一致：按 "Login" 算宽度只清 80px，右边会残留旧文字（实测出现
+           "LoginS Login"）。这里用标题栏的真实文字，并清满整条标题栏高度。 */
+        const char *t = "WinDOS Login";
+        int tw = 0; while (t[tw]) tw++;
+        if (tw == 0) break;
+        int tx = 5*UI_SCALE + SHADOW, ty = 4*UI_SCALE + SHADOW;
+        int tW = tw * 8 * UI_SCALE, tH = 16 * UI_SCALE;
+        /* 清掉旧文字（白底重填）*/
+        fill_rect_c(b, W, W, H, tx, ty, tW, tH, 0x00FFFFFF);
+        /* 按激活状态重画文字：活动=黑，非活动=灰 */
+        put_str_cs(b, W, W, H, tx, ty, t,
+                   on ? 0x00000000 : 0x00808080, UI_SCALE);
+        /* 只刷新文字那块（不含阴影带，所以不会触发阴影合成）*/
+        io_cli();
+        sheet_refresh(g_login_sht, tx, ty, tx + tW, ty + tH);
+        io_sti();
+        break;
+    }
+}
+
+void win_activate(int idx) {
+    for (int i = 0; i < g_wincnt; i++) {
+        if (i == idx) {
+            g_wins[i].active = 1;
+            g_wins[i].active_tick = (u32)g_ticks;
+        } else if (g_wins[i].active) {
+            g_wins[i].active = 0;
+            /* 非活动 → 重画成灰标题（不能调 win_redraw：它会 refresh_all 递归）*/
+            if (g_wins[i].sht && !g_wins[i].maxed) {
+                g_draw_active = 0;
+                draw_win_shadow(g_wins[i].buf, g_wins[i].bw - 2 * SHADOW,
+                                g_wins[i].bh - 2 * SHADOW, g_wins[i].title,
+                                UI_SCALE, g_wins[i].chrome);
+                g_draw_active = 1;
+            }
+        }
+    }
+}
+
 static void win_redraw(int i) {
     if (i < 0 || i >= g_wincnt || !g_wins[i].sht) return;
+    g_draw_active = g_wins[i].active ? 1 : 0;   /* 按该窗口自身状态画标题色 */
     if (g_wins[i].maxed && g_wins[i].maxbuf) {
         draw_win_plain(g_wins[i].maxbuf, g_hr2, g_vr2 - 40, g_wins[i].title, UI_SCALE, g_wins[i].chrome);
     } else {
         draw_win_shadow(g_wins[i].buf, g_wins[i].bw - 2 * SHADOW, g_wins[i].bh - 2 * SHADOW,
                         g_wins[i].title, UI_SCALE, g_wins[i].chrome);
     }
+    g_draw_active = 1;                          /* 恢复默认（新建窗口是活动的）*/
     shtctl_refresh_all(g_shtctl);
 }
 
 static void win_remove(struct SHEET *s);   /* 前置声明 */
 
 /* 强制销毁窗口（TerminateProcess 用：无视 DisableClose）*/
-static void win_kill(int i) {
+void win_kill(int i) {
     if (i < 0 || i >= g_wincnt) return;
     struct SHEET *s = g_wins[i].sht, *ms = g_wins[i].maxsht;
     if (ms) { sheet_free(ms); g_wins[i].maxsht = 0; }
@@ -481,7 +560,14 @@ struct SHEET *g_login_sht = 0;
    其他调用号 → 返回 -1（错误，不静默放过）
    注意：不能用 register-asm 变量读寄存器（编译器会优化掉 if），
    所以用显式 movq 读 RAX/RDI。 */
+/* 进程表（定义在这里——头文件里的 static 会给每个 .cpp 一份副本）*/
+struct ProcSlot g_procs[PROC_MAX];
+pid_t g_next_pid = 1;
+handle_t g_user_handle = -1;   /* 当前 Ring3 程序的进程句柄 */
+u64 g_sys_num, g_sys_arg0, g_sys_arg1, g_sys_arg2, g_sys_arg3, g_sys_arg4, g_sys_arg5;
 extern "C" u8 _bss_end;   /* 用户可访问内存上界（按它推导——见下面 US 位翻转） */
+extern volatile int g_in_user;   /* 定义在下方；dispatch 要用 */
+extern u32 g_user_pid;
 extern volatile u32 g_ticks;   /* PIT 时钟计数（定义在下方；这之前要用） */
 /* 用户指针必须在已翻 US=1 的区域里（上限按 _bss_end 推，不写死） */
 static u64 api_bad_ptr(const char *who, u64 p) {
@@ -497,50 +583,55 @@ static int user_ptr_ok(u64 p) {
     return (p >= 0x1000 && p < lim);
 }
 
-extern "C" u64 syscall_dispatch(void) {
-    /* register-asm variables are UB (compiler optimizes the if away) —
-       read regs explicitly with mov */
-    u64 num, a1;
-    __asm__ volatile("movq %%rax, %0" : "=r"(num));
-    __asm__ volatile("movq %%rdi, %0" : "=r"(a1));
-    /* 3/4/5 = DisableMaximize / DisableMinimize / DisableClose
-       —— 软限制：只影响窗口按钮，管理员用 TerminateProcess 仍可结束进程 */
-    if (num >= 3 && num <= 5) {
-        u32 bit = (num == 3) ? 4u : (num == 4 ? 2u : 1u);
-        int idx = -1;
-        for (int i = g_wincnt - 1; i >= 0; i--) {
-            if (g_wins[i].sht && g_wins[i].sht != g_login_sht) { idx = i; break; }
-        }
-        if (idx < 0) return (u64)-1;
-        g_wins[idx].chrome &= ~bit;
-        win_redraw(idx);
-        { char db[64]; ksprintf(db, "[KERNEL/GUI] chrome=%x (syscall %d)\n",
-                                g_wins[idx].chrome, (int)num); out_file_str(db); }
-        return 0;
+/* 用户程序结束 → 回到内核主循环。
+   jump_user 用的是独立栈，user_kill 不能 ret（那条栈上没有返回地址），
+   所以直接恢复 rsp + rip 跳回主循环里记下的位置。 */
+/* 内核栈顶地址（back_to_kernel 切栈用，启动时填）*/
+u64 g_kstack_top = 0;
+/* 用户程序结束后的落点：**不回主循环**（栈帧对不上，跳回去必崩），
+   而是把内核栈切到 g_kstack 顶，然后进一个「等键盘/鼠标」的简单循环。
+   反正用户程序结束后系统也不需要再做别的事——中断照常跑，光标照常动。 */
+extern "C" void __attribute__((noreturn)) back_to_kernel(void) {
+    u64 top = g_kstack_top;
+    /* 切栈后不能再碰任何局部变量——直接进死循环 */
+    __asm__ volatile("movq %0, %%rsp; xorq %%rbp, %%rbp" :: "r"(top) : "memory");
+    for (;;) {
+        __asm__ volatile("sti; hlt; cli" ::: "memory");
     }
+    __builtin_unreachable();
+}
+
+/* 内核侧实现（定义在文件末尾的 sys/systemcalls.h 里）*/
+int k_exit_process(u32 code);
+int k_disable(u32 num);
+
+extern "C" u64 syscall_dispatch(void) {
+    /* RAX 是调用号（它没被 C 破坏——C 不知道 RAX 有意义，但为稳妥也存了）；
+       参数全部从 isr.S 存好的全局读（寄存器早被 C 自己的代码占用了）。 */
+    u64 num = g_sys_num;
+    u64 a1 = g_sys_arg0, a2 = g_sys_arg1, a3 = g_sys_arg2;
+    u64 a4 = g_sys_arg3, a5 = g_sys_arg4, a6 = g_sys_arg5;
+    (void)a6;
+    if (num == 2) {
+        return k_exit_process((u32)a1);
+    }
+    if (num >= 3 && num <= 5) {
+        return k_disable((u32)num);
+    }
+
     /* 6 = TerminateProcess(pid)：当前只有一个"进程"，pid 忽略。
        ⚠️ 现有实现只强制销毁窗口（无视 DisableClose）；真正的进程终止要等调度器。*/
     if (num == 6) {
-        /* TerminateProcess(pid, code)：rdi=pid, rsi=code(忽略) */
-        u32 pid = (u32)a1;
-        if (pid == 0) pid = g_user_pid;             /* 0 = 当前进程 */
-        if (pid != 0 && pid == g_user_pid && g_in_user) {
-            int idx = -1;
-            for (int t = g_wincnt - 1; t >= 0; t--)
-                if (g_wins[t].sht && g_wins[t].sht != g_login_sht) { idx = t; break; }
-            if (idx >= 0) win_kill(idx);
-            { char db[80]; ksprintf(db, "[KERNEL/USER] TerminateProcess(pid=%d) -> back to kernel\n", (int)pid); out_file_str(db); }
-            user_kill();                            /* 不返回用户态 */
-            return 0;
-        }
-        if (pid != 0 && sched_kill(pid) == 0) {
-            char db[64]; ksprintf(db, "[SCHED] killed pid=%d\n", (int)pid); out_file_str(db);
-            return 0;
-        }
-        return (u64)-1;                             /* 没有这个 pid */
+        return TerminateProcess(a1, (u32)a2);   /* hProcess, code */
     }
-    /* 7 = GetCurrentProcess() → 当前 pid */
-    if (num == 7) return (u64)(g_in_user ? g_user_pid : sched_current_pid());
+    /* 7 = GetCurrentProcess() → 进程**句柄**（表下标；-1 = 无）*/
+    if (num == 7) {
+        if (g_in_user) return (u64)(long long)g_user_handle;
+        pid_t p = sched_current_pid();
+        return (u64)(long long)(p ? pid_to_handle(p) : -1);
+    }
+    /* 18 = GetCurrentProcessID() → 进程 **ID**（PID）*/
+    if (num == 18) return (u64)(g_in_user ? g_user_pid : sched_current_pid());
     /* 8 = GetTickCount() → 毫秒（PIT 100Hz，1 tick = 10ms） */
     if (num == 8) return (u64)g_ticks * 10ull;
     /* 9 = Sleep(ms)：开中断停机等时钟推进（Ring3 不许 hlt，内核代劳） */
@@ -551,7 +642,6 @@ extern "C" u64 syscall_dispatch(void) {
     }
     /* 10 = GetDesktopResolution(w*, h*) */
     if (num == 10) {
-        u64 a2; __asm__ volatile("movq %%rsi, %0" : "=r"(a2));
         if (!user_ptr_ok(a1)) return api_bad_ptr("GetDesktopResolution w", a1);
         if (!user_ptr_ok(a2)) return api_bad_ptr("GetDesktopResolution h", a2);
         *(u32 *)a1 = (u32)g_hr2;
@@ -576,27 +666,98 @@ extern "C" u64 syscall_dispatch(void) {
     }
     /* 13 = GetMousePos(x*, y*) → 屏幕坐标（图层坐标，含边框） */
     if (num == 13) {
-        u64 a2; __asm__ volatile("movq %%rsi, %0" : "=r"(a2));
         if (!user_ptr_ok(a1)) return api_bad_ptr("GetMousePos x", a1);
         if (!user_ptr_ok(a2)) return api_bad_ptr("GetMousePos y", a2);
         *(int *)a1 = g_mx;
         *(int *)a2 = g_my;
         return 0;
     }
-    /* 未实现 API：调用号是 NaN 载荷 0xFFFFFFF1..F5（指数全 1 → NaN），
-       低 4 位就是 API 号。不占真编号，以后加多少 API 都不会撞号。
-       （以前 CreateWindow 发 3、FillRect 发 4、DestroyWindow 发 5、
-         PollInput 发 6，和软限制/Terminate 撞号 → 静默错乱） */
-    if ((num & 0xFFFFFFF0u) == 0xFFFFFFF0u) {
-        static const char *nm[] = { "?", "DrawRect", "CreateWindow", "FillRect",
-                                    "DestroyWindow", "PollInput" };
-        u32 tag = (u32)(num & 0xFu);
-        char db[80];
-        ksprintf(db, "[KERNEL/API] unimplemented: %s (NaN %x)\n",
-                 (tag >= 1 && tag <= 5) ? nm[tag] : "?", (u32)num);
-        out_file_str(db);
-        return (u64)-1;
+    /* 14 = CreateWindow(x, y, w, h, title) → 返回窗口句柄（= g_wins 下标）*/
+    if (num == 14) {
+        int wx = (int)a1, wy = (int)a2, ww = (int)a3, wh = (int)a4;
+        const char *wt = (const char *)a5;
+        { char db[112]; ksprintf(db, "[KERNEL/GUI] CreateWindow arg x=%d y=%d w=%d h=%d t=%lx\n",
+                                 wx, wy, ww, wh, a5); out_file_str(db); }
+        if (ww < 80 || wh < 50 || ww > 1600 || wh > 1000) { out_file_str("[KERNEL/GUI] reject: size\n"); return (u64)-1; }
+        if (!user_ptr_ok(a5)) { out_file_str("[KERNEL/GUI] reject: title ptr\n"); return api_bad_ptr("CreateWindow title", a5); }
+        if (g_wincnt >= (int)(sizeof(g_wins)/sizeof(g_wins[0]))) { out_file_str("[KERNEL/GUI] reject: slots full\n"); return (u64)-1; }
+        int BW = ww + 2 * SHADOW, BH = wh + 2 * SHADOW;
+        u32 pages = (u32)((BW * BH * 4 + 4095) / 4096);
+        u32 *nb = (u32 *)page_alloc(pages);
+        if (!nb) { char db[80]; ksprintf(db, "[KERNEL/GUI] reject: page_alloc %d\n", (int)pages); out_file_str(db); return (u64)-1; }
+        struct SHEET *ns = sheet_alloc(g_shtctl);
+        if (!ns) { out_file_str("[KERNEL/GUI] reject: sheet_alloc\n"); page_free(nb, pages); return (u64)-1; }
+        int i = g_wincnt;
+        struct WinSlot *w = &g_wins[i];
+        w->sht = ns; w->buf = nb; w->bw = BW; w->bh = BH; w->col_inv = COL_INV;
+        w->x = wx; w->y = wy; w->maxed = 0; w->maxsht = 0; w->maxbuf = 0;
+        w->buf_pages = pages; w->min = 0; w->chrome = 7;
+ w->active = 1; w->active_tick = (u32)g_ticks;   /* 新窗口默认活动 */
+ w->owner_pid = g_in_user ? g_user_pid : 0;
+        /* 标题拷进 title_store（用户指针随时会失效）*/
+        { int k = 0; while (wt[k] && k < 47) { w->title_store[k] = wt[k]; k++; } w->title_store[k] = 0; }
+        w->title = w->title_store;
+        out_file_str("[KERNEL/GUI] step1 draw_shadow\n");
+        draw_win_shadow(nb, ww, wh, w->title, UI_SCALE, w->chrome);
+        out_file_str("[KERNEL/GUI] step2 setbuf\n");
+        sheet_setbuf(ns, nb, BW, BH, COL_INV);
+        out_file_str("[KERNEL/GUI] step3 slide\n");
+        sheet_slide(ns, wx, wy);
+        out_file_str("[KERNEL/GUI] step4 updown\n");
+        sheet_updown(ns, g_shtctl->top);
+        out_file_str("[KERNEL/GUI] step5 shadowreg\n");
+        g_shadow_shts[g_shadow_cnt++] = ns;
+        g_wincnt++;
+        out_file_str("[KERNEL/GUI] step6 taskbar\n");
+        taskbar_draw();
+        out_file_str("[KERNEL/GUI] step7 refresh_all\n");
+        shtctl_refresh_all(g_shtctl);
+        out_file_str("[KERNEL/GUI] step8 done\n");
+        { char db[80]; ksprintf(db, "[KERNEL/GUI] CreateWindow h=%d %dx%d owner=%d\n", i, ww, wh, (int)w->owner_pid); out_file_str(db); }
+        return (u64)i;
     }
+    /* 15 = DestroyWindow(h)：只能销毁自己名下的窗口 */
+    if (num == 15) {
+        int h = (int)a1;
+        if (h < 0 || h >= g_wincnt) return (u64)-1;
+        u32 me = g_in_user ? g_user_pid : 0;
+        if (g_wins[h].owner_pid != 0 && g_wins[h].owner_pid != me) return (u64)-1;  /* 不是你的 */
+        win_kill(h);
+        return 0;
+    }
+    /* 16 = RenameWindow(h, name) */
+    if (num == 16) {
+        int h = (int)a1;
+        if (h < 0 || h >= g_wincnt) return (u64)-1;
+        if (!user_ptr_ok(a2)) return api_bad_ptr("RenameWindow name", a2);
+        u32 me = g_in_user ? g_user_pid : 0;
+        if (g_wins[h].owner_pid != 0 && g_wins[h].owner_pid != me) return (u64)-1;
+        const char *nn = (const char *)a2;
+        int k = 0; while (nn[k] && k < 47) { g_wins[h].title_store[k] = nn[k]; k++; }
+        g_wins[h].title_store[k] = 0;
+        g_wins[h].title = g_wins[h].title_store;
+        { char db[96]; ksprintf(db, "[KERNEL/GUI] rename h=%d -> '%s'\n", h, g_wins[h].title); out_file_str(db); }
+        /* 顺序：先改任务栏按钮（写 back_buf），再让 win_redraw 一次刷屏——
+           否则 refresh_all 之后改 back_buf，任务栏那段不会上屏 */
+        taskbar_draw();
+        win_redraw(h);        /* 重画标题+边框+阴影，内部含 shtctl_refresh_all */
+        return 0;
+    }
+    /* 17 = GetActiveWindow() → 本进程**最近激活**的窗口句柄（B 语义）
+       没有窗口返回 -1。注意：这是窗口句柄（HWND 那套），不是进程句柄。 */
+    if (num == 17) {
+        u32 me = g_in_user ? g_user_pid : 0;
+        int best = -1; u32 best_tick = 0;
+        for (int i = 0; i < g_wincnt; i++) {
+            if (!g_wins[i].sht || g_wins[i].owner_pid != me) continue;
+            if (best < 0 || g_wins[i].active_tick >= best_tick) {
+                best = i; best_tick = g_wins[i].active_tick;
+            }
+        }
+        return (u64)(long long)best;
+    }
+    /* 未实现 API：调用号 0xFFFFFFFF（NaN）→ 直接返回 -1，不区分是谁 */
+    if (num == 0xFFFFFFFFu) return (u64)-1;
     if (num == 1) {
         /* 用户可访问区 = 已翻 US=1 的低内存（与上面 US 位翻转同一来源）。
            不能写死 8MB：.bss 涨到 10.6MB 后用户字符串/栈都在 8MB 以上，
@@ -615,6 +776,16 @@ volatile u32 g_ticks;
 static int g_exfat_on_nvme = 0;
 u64 g_user_kern_rsp = 0;      /* 进用户态前保存的内核栈 */
 u64 g_syscall_user_rsp = 0;   /* syscall 入口临时存用户栈（isr.S 用） */
+/* syscall 参数（isr.S 里在 call 之前存进来——C 函数不能直接读寄存器） */
+/* 内核栈（TSS.RSP0 指向它，也是 back_to_kernel 恢复的目标）——提到文件作用域，
+   因为 back_to_kernel 要用它 */
+static u8 g_kstack[16384] __attribute__((aligned(16)));
+/* back_to_kernel 的目标：用户程序结束后跳回主循环（rsp + 标签地址） */
+u64 g_back_rsp = 0, g_back_rip = 0;
+u64 g_mainloop_rsp = 0;       /* 主循环入口的 rsp（用户程序返回时恢复到这里） */
+/* 崩溃黑匣子用的盘位——exfat_init 成功后填（黑匣子不自己探测，避免在坏状态下摸盘） */
+int g_crash_ch = 0, g_crash_dv = 0;
+u32 g_crash_part_lba = 0;
 volatile int g_in_user = 0;   /* 当前是否在 Ring3 */
 volatile int g_kill_user = 0; /* 请求终止用户程序 */
 u32 g_user_pid = 0;           /* Ring3 程序的 pid（jump_user 里分配）*/   /* NVMe 上挂上 exFAT 后置 1：禁用裸扇区日志/自测 */
@@ -689,11 +860,28 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
     { int st1 = draw_selftest(); char dbg[64];
       ksprintf(dbg, "[KERNEL/INFO] [DRAW] selftest %s (r=%d)", st1 == 0 ? "PASS" : "FAIL", st1);
       out_file_str(dbg); out_file_str("\n"); }
+    /* ── 动态堆：把引导器从 UEFI 要来的 64MB 交给页分配器 ── */
+    { int pr = page_init(info->heap_base, info->heap_size);
+      char dbg[112];
+      ksprintf(dbg, "[KERNEL/INFO] [MEM] heap=%lx size=%lxB init=%d pages=%d\n",
+               info->heap_base, info->heap_size, pr, page_total_pages());
+      out_file_str(dbg); }
+    /* 页分配器自检：分配/4KB对齐/连续/写满/释放回收 */
+    { int st2 = page_selftest(); char dbg[80];
+      ksprintf(dbg, "[KERNEL/INFO] [MEM] page allocator %s (r=%d) pool=%d pages",
+               st2 == 0 ? "PASS" : "FAIL", st2, page_free_pages());
+      out_file_str(dbg); out_file_str("\n"); }
     /* ── 调度器自检（协作式轮转）：A/B 交替各跑 3 步 ── */
     {
         sched_init();
-        sched_create(task_a, "A");
-        sched_create(task_b, "B");
+        /* T1: 默认 4 页 */
+        { u32 p1 = sched_create(task_a, "A");
+          char db[72]; ksprintf(db, "[SCHED/T] default4 pid=%d\n", (int)p1); out_file_str(db); }
+        /* T2: 显式 64 页；T3: 0 页应失败 */
+        { u32 p2 = sched_create_ex(task_b, "B", 8);
+          char db[72]; ksprintf(db, "[SCHED/T] pages8 pid=%d\n", (int)p2); out_file_str(db); }
+        { u32 p3 = sched_create_ex(task_b, "B-bad", 0);
+          char db[72]; ksprintf(db, "[SCHED/T] zero pid=%x (expect FFFFFFFF)\n", (u32)p3); out_file_str(db); }
         int guard = 0;
         while (sched_alive() > 0 && guard++ < 1000) sched_yield();
         char db[112];
@@ -710,17 +898,6 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
                  (int)pc, kr, (u32)c_before, (u32)g_tc, sched_alive());
         out_file_str(db);
     }
-    /* ── 动态堆：把引导器从 UEFI 要来的 64MB 交给页分配器 ── */
-    { int pr = page_init(info->heap_base, info->heap_size);
-      char dbg[112];
-      ksprintf(dbg, "[KERNEL/INFO] [MEM] heap=%lx size=%lxB init=%d pages=%d\n",
-               info->heap_base, info->heap_size, pr, page_total_pages());
-      out_file_str(dbg); }
-    /* 页分配器自检：分配/4KB对齐/连续/写满/释放回收 */
-    { int st2 = page_selftest(); char dbg[80];
-      ksprintf(dbg, "[KERNEL/INFO] [MEM] page allocator %s (r=%d) pool=%d pages",
-               st2 == 0 ? "PASS" : "FAIL", st2, page_free_pages());
-      out_file_str(dbg); out_file_str("\n"); }
     { char dbg[112]; ksprintf(dbg,"[KERNEL/INFO] bootdev kind=%d pci=%x part_lba=%x part_sz=%x ch=%d dv=%d",
         info->ctrl_kind, info->pci_addr, info->part_lba, info->part_size, info->ata_ch, info->ata_dv); out_file_str(dbg); }
     /* ── ATA 真盘读取自检：用 UEFI 给的位置直接读分区引导扇区，
@@ -880,7 +1057,7 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
        shtctl = 图层管理器：管理所有图层（背景/窗口/光标）的叠放和刷新
        声明顺序重要：lm_map 在前、shtctl 在后，BSS 里不重叠 */
     /* 屏幕映射数组：从动态堆分配（原来是 .bss 里 2MB 静态数组）*/
-    u8 *lm_map = (u8*)page_alloc((1920u*1080u + 4095u) >> 12);
+    u8 *lm_map = (u8*)page_alloc((hr * vr + 4095u) >> 12);
     if (!lm_map) { LOG_CRITICAL("lm_map alloc fail"); for(;;) __asm__ volatile("hlt"); }
     static SHTCTL shtctl; shtctl_init(&shtctl, fb, hr, vr, lm_map);
     { char mb[64]; ksprintf(mb, "[KERNEL/MEM] lm_map=%x free=%d\n", (u32)(u64)lm_map, page_free_pages()); out_file_str(mb); }
@@ -911,7 +1088,8 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
        800x600 的数组按 1280x800 用会越界写 ~2.1MB，正好糊掉
        cur_buf / kstack / login_wbuf / g_fb / tss / user_stack */
     /* 背景缓冲：从动态堆分配（原来是 .bss 里 8.3MB 静态数组）*/
-    u32 *back_buf = (u32*)page_alloc((1920u*1080u*4u + 4095u) >> 12);
+    /* 按**实际**分辨率分配（不写死 1920×1080）——写死会在别的模式下越界或不够 */
+    u32 *back_buf = (u32*)page_alloc((hr * vr * 4u + 4095u) >> 12);
     if (!back_buf) { LOG_CRITICAL("back_buf alloc fail"); for(;;) __asm__ volatile("hlt"); }
     { char mb[64]; ksprintf(mb, "[KERNEL/MEM] back_buf=%x free=%d\n", (u32)(u64)back_buf, page_free_pages()); out_file_str(mb); }
     /* background + taskbar (bottom 40px black) — must MATCH the desktop
@@ -963,10 +1141,10 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
        然后 PIC 初始化、PIT 定时器、键盘/鼠标驱动、开中断(sti) */
     /* ★ 内核栈(TSS.RSP0)：中断/系统调用切换的栈——必须在开中断(sti)前设置，
        否则中断触发→CPU 切到未设置的 RSP0(垃圾栈)→中断处理卡死(freeze) */
-    static u8 kstack[16384];
     u64 ksp;
-    __asm__ volatile("lea %1, %0" : "=r"(ksp) : "m"(kstack[0]));
-    tss_set_rsp0(ksp + sizeof(kstack));
+    __asm__ volatile("lea %1, %0" : "=r"(ksp) : "m"(g_kstack[0]));
+    tss_set_rsp0(ksp + sizeof(g_kstack));
+    g_kstack_top = ksp + sizeof(g_kstack);
 
     for(int i=0;i<256;i++)set_gate(i,(void*)isr_default);
     exc_init();   // 异常 0-31 → 蓝屏
@@ -993,7 +1171,7 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
     // login_wbuf = 登录窗口的像素缓冲（400x200）
     // 输入 "sysdebug" 按回车 → Ring 1；其他名字 → Ring 3
     LOG_INFO("[login]1 buf");
-    static char login_buf[32]; int login_len = 0; int logged_in = 0;
+    int logged_in = 0;
     LOG_INFO("[login]2 wbuf");
     static u32 login_wbuf[(LOGIN_W+2*SHADOW)*(LOGIN_H+2*SHADOW)];   /* ★ 带阴影（加大缓冲） */
     LOG_INFO("[login]3 draw_shadow");
@@ -1025,7 +1203,8 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
       w->col_inv = COL_INV; w->x = win_sht->vx0; w->y = win_sht->vy0; w->title = "WinDOS"; w->min = 0; w->chrome = 7; }
     { struct WinSlot *w = &g_wins[g_wincnt++];
       w->sht = login_sht; w->buf = login_wbuf; w->bw = LOGIN_W+2*SHADOW; w->bh = LOGIN_H+2*SHADOW;
-      w->col_inv = COL_INV; w->x = login_sht->vx0; w->y = login_sht->vy0; w->title = "Login"; w->min = 0; w->chrome = 2; }   /* 只能最小化 */
+      w->col_inv = COL_INV; w->x = login_sht->vx0; w->y = login_sht->vy0; w->title = "Login"; w->min = 0; w->chrome = 2;
+      w->active = 1; w->active_tick = (u32)g_ticks; }   /* 只能最小化；默认活动 */
     taskbar_draw();
     g_taskbar_paint = taskbar_paint;   /* refresh_all 也要画按钮 */
     shtctl_refresh_all(&shtctl);
@@ -1036,9 +1215,36 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
         out_file_str("[KERNEL/FS] exfat_init call");
         /* 测试期：不指定盘位（ctrl_kind=0 → 不强制），让 exFAT 探测自己找 exFAT 卷
            （引导卷是 FAT，会被跳过；会命中挂着的那块 exFAT 测试盘）*/
-        exfat_set_dev(0, 0, 0, 0, 0);
+        /* 崩溃黑匣子盘 = 第二块 IDE 盘（QEMU 挂的 disks/windisk.img，
+           内容就是 esp/memdisk.img 的副本）。挂它而不是暴力探测：
+           这样 exfat_write_file("CRASH.TXT") 直接落在 memdisk 镜像里，
+           引导器下次读同一个镜像就能看到。 */
+        /* 诊断：4 个 IDE 盘位各读 LBA128，看哪块盘是 ExFAT */
+        for (int _c = 0; _c <= 1; _c++) for (int _d = 0; _d <= 1; _d++) {
+            u8 _b[512];
+            int _r = ide_read_sector(_c, _d, 128, 1, _b);
+            char _db[96];
+            ksprintf(_db, "[KERNEL/PROBE] ch%d dv%d rd=%d sig=%c%c%c%c%c\n",
+                     _c, _d, _r, _r==0?_b[3]:'?', _r==0?_b[4]:'?', _r==0?_b[5]:'?',
+                     _r==0?_b[6]:'?', _r==0?_b[7]:'?');
+            out_file_str(_db);
+            if (_r == 0 && _b[3]=='E'&&_b[4]=='X'&&_b[5]=='F'&&_b[6]=='A'&&_b[7]=='T') {
+                exfat_set_dev(1, _c, _d, 128, 0);
+            }
+        }
         int r = exfat_init();
         out_file_str("[KERNEL/FS] exfat_init done");
+        /* exFAT 就绪 → 填黑匣子盘位 + 删掉上次遗留的 CRASH.TXT
+           （不删的话每次开机 UEFI 都会弹上次的崩溃信息） */
+        if (r == 0) {
+            exfat_get_dev(&g_crash_ch, &g_crash_dv, &g_crash_part_lba);
+            int dc = crash_clear();
+            { char db[80]; ksprintf(db, "[KERNEL/CRASH] cleared=%d dev=%d/%d lba=%d\n",
+                                    dc, g_crash_ch, g_crash_dv, (int)g_crash_part_lba);
+              out_file_str(db); }
+        } else {
+            out_file_str("[KERNEL/CRASH] no exfat -> blackbox disabled\n");
+        }
         /* ── QEMU 检测：CPUID hypervisor leaf 0x40000000
            QEMU TCG → "TCGTCGTCG"、KVM → "KVMKVMKVM"（真硬件无 hypervisor） ── */
         {
@@ -1269,9 +1475,12 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
        每 200 个时钟 tick 打印一次心跳日志（证明系统活着） */
     out_file_str("[KERNEL/FS] mainloop enter\n");
     volatile u32 last_tick = 0; int hb = 0;
+    /* back_to_kernel 的落点：记在「进入 for 之前」——那时 for 的局部变量已就位 */
+    __asm__ volatile("movq %%rsp, %0" : "=r"(g_mainloop_rsp));
     u32 t0_sec = (u32)info->tm_hour * 3600 + (u32)info->tm_min * 60 + (u32)info->tm_sec;   /* GetTime 初始时间转秒 */
     LOG_INFO("Mainloop entering.");
     for (u64 n = 0; true; n++) {
+    mainloop_top:;
         io_cli();
         /* ORIGINAL: NO per-frame sheet_updown — cursor top is handled in the
            click handler only (sheet_updown(cur_sht, top) there). Per-frame
@@ -1286,6 +1495,12 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
                 out_str_serial(dbg);
                 if (g_exfat_on_nvme) filelog_flush();   /* 文件日志 */
                 else logdisk_flush();                   /* 裸扇区日志 */
+            }
+            /* 登录输入框光标闪烁（每 0.5s）：直接调 login_repaint_edit()，
+               它内部按当前 active/focus 状态重画，并从 h=0 起刷新（阴影不会叠加）*/
+            if (!logged_in && login_sht && g_login_active && g_login_focus_edit
+                && (g_ticks % 50 == 0)) {
+                login_repaint_edit();
             }
             if(g_ticks % 100 == 0){
                 /* 任务栏时钟（GetTime 初始时间 + PIT 累加——走字） 不管他*/
@@ -1354,7 +1569,34 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
                         LOG_INFO("[login] refreshed");
                         {char dbg[32]; ksprintf(dbg,"J%d ",ring); out_str(dbg);}
                         LOG_INFO("[login] jump_user");
-                        jump_user(user_main, ring);   // ← 跳进用户态（sysret）
+                        /* 记下回到主循环的位置（用户程序 ExitProcess 后跳回这里）*/
+                        g_back_rsp = g_mainloop_rsp;   /* 用主循环的栈，不是这个分支的 */
+                        g_back_rip = (u64)&&mainloop_top;
+                        /* 先试从盘上加载 APP.BIN（ELF64 或 PE32+）；
+                           没有就退回编进内核的 user_main —— 这样改程序不用重编内核 */
+                        u64 entry = (u64)user_main;
+                        {
+                            struct EXFAT_FILE_INFO fi = {};
+                            if (exfat_find(get_root_dir_cluster("KERNEL"), "APP.BIN", &fi) == 0 && fi.data_len > 0) {
+                                u32 pages = (u32)((fi.data_len + 4095) / 4096);
+                                u8 *buf = (u8 *)page_alloc(pages > 0 ? pages : 1);
+                                if (buf && exfat_read_ex(&fi, buf) == 0) {
+                                    struct LoadedImage img = {};
+                                    int lr = load_image(buf, fi.data_len, &img);
+                                    { char db[96]; ksprintf(db, "[KERNEL/LOAD] APP.BIN %d B -> r=%d fmt=%d entry=%lx\n",
+                                                            (int)fi.data_len, lr, img.fmt, img.entry); out_file_str(db); }
+                                    if (lr == 0) entry = img.entry;
+                                } else out_file_str("[KERNEL/LOAD] APP.BIN read fail\n");
+                                if (buf) page_free(buf, pages > 0 ? pages : 1);
+                            } else {
+                                out_file_str("[KERNEL/LOAD] no APP.BIN, using builtin user_main\n");
+                            }
+                        }
+                        jump_user(entry, ring);   // ← 跳进用户态（sysret）
+                        /* jump_user 不会返回：用户程序 ExitProcess 后由 back_to_kernel
+                           直接跳回主循环顶部（g_back_rip 指向 mainloop_top）*/
+                    } else if (!g_login_active) {
+                        /* 非活动窗口：不处理任何编辑键（输入被忽略）*/
                     } else if(s0==0x08){ /* Backspace */
                         if(login_len>0) login_len--;
                     } else if(s0>=' '&&login_len<31){
@@ -1367,9 +1609,16 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
                                 LOGIN_BX+SHADOW, LOGIN_BY+SHADOW, LOGIN_BW, LOGIN_BH, 0x00101010);   /* 清输入框（带裁剪）*/
                     char line[40];
                     for(int i=0;i<login_len&&i<31;i++) line[i]=login_buf[i];
-                    line[login_len>31?31:login_len]=0;
+                    /* 光标：只有「活动 + 输入框有焦点」才显示，形状是竖线 '|'，0.5s 闪一次 */
+                    if (g_login_active && g_login_focus_edit && ((g_ticks / 50) & 1) == 0) {
+                        line[login_len > 31 ? 31 : login_len] = '|';
+                        line[(login_len > 31 ? 31 : login_len) + 1] = 0;
+                    } else {
+                        line[login_len>31?31:login_len]=0;
+                    }
                     put_str_cs(login_wbuf, LOGIN_W + 2 * SHADOW, LOGIN_W + 2 * SHADOW, LOGIN_H + 2 * SHADOW,
-                               LOGIN_BX + 8 + SHADOW, LOGIN_BY + SHADOW + 4, line, 0x00FFFFFF, UI_SCALE);
+                               LOGIN_BX + 8 + SHADOW, LOGIN_BY + SHADOW + 4, line,
+                               g_login_active ? 0x00FFFFFF : 0x00808080, UI_SCALE);
                     io_cli();  /* 图层操作——不能被 isr2c 打断 */
                     sheet_refresh(login_sht, LOGIN_BX - 8 + SHADOW, LOGIN_BY - 8 + SHADOW, LOGIN_BX + LOGIN_BW + 8 + SHADOW, LOGIN_BY + LOGIN_BH + 8 + SHADOW);
                     io_sti();
@@ -1393,10 +1642,17 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
             else keystatus[d&0x7F]=0;
             /* 调试热键：Ctrl+Shift+B → 故意蓝屏（死屏）
                用真实的 Shift 状态(key_shift)判断——keystatus 可能被 0xFF
-               错误字节污染（幽灵键），之前误触发过，所以双保险 */
-            if(!bsod_triggered&&keystatus[0x1D]&&(key_shift!=0)&&keystatus[0x30]){
+               错误字节污染（幽灵键），之前误触发过，所以双保险。
+               单键触发：连按三下 Z（0x2C）。普通字母键一定收得到——
+               实测 F12 被 GTK 吞、反斜杠 0x2B 不在 keytable0 里。 */
+            {   static int zz = 0;
+                if(d == 0x2C) { zz++; if(zz >= 3) { bsod_triggered = 1; } }
+                else if(d == 0xAC) { /* 松开不清零：连按不要求精确时序 */ }
+            }
+            if(!bsod_triggered && ((keystatus[0x1D]&&(key_shift!=0)&&keystatus[0x30])
+                                   || bsod_triggered)){
                 bsod_triggered=1;
-                LOG_CRITICAL("User triggered panic (Ctrl+Shift+B)");
+                LOG_CRITICAL("User triggered panic (Ctrl+Shift+B / F12)");
                 panic("USER_CTRL_SHIFT_B");
             }
         } else {
@@ -1410,3 +1666,6 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
 void operator delete(void*,unsigned long){}
 extern "C" void __cxa_atexit(){}
 extern "C" void *memset(void*d,int v,unsigned long n){unsigned char*p=(unsigned char*)d;while(n--)*p++=(unsigned char)v;return d;}
+
+/* syscall 实现放在最后：它要用 g_wins / win_kill 等本文件的定义 */
+#include "sys/systemcalls.h"

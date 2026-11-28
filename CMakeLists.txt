@@ -39,4 +39,6 @@ add_executable(WinDOS
         uefi_rust/kernel_old/mouse.c
         uefi_rust/kernel_old/mtask.c
         uefi_rust/kernel_old/sheet.c
-        uefi_rust/kernel_old/timer.c)
+        uefi_rust/kernel_old/timer.c
+        kernel/sys/systemcalls.h
+        kernel/sys/systemcalls.h)
