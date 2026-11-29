@@ -37,9 +37,9 @@ void kfree(void *ptr);
 
    1  WriteConsole(ptr)                  已实现
    2  ExitProcess(code)                  已实现（结束当前进程）
-   3  DisableMaximize                    已实现
-   4  DisableMinimize                    已实现
-   5  DisableClose                       已实现
+   3  DisableMaximize(hWnd)              已实现（只能改自己的窗口）
+   4  DisableMinimize(hWnd)              已实现
+   5  DisableClose(hWnd)                 已实现
    6  TerminateProcess(pid, code)        已实现
    7  GetCurrentProcess()                已实现（进程句柄）
    18 GetCurrentProcessID()              已实现（进程 ID）
@@ -131,15 +131,16 @@ static inline void WriteConsole(const char *s) { SYS1(SYS_S(SYS_WRITE_CONSOLE), 
 /* ── 窗口按钮软限制（syscall 3/4/5）──
    注意：这是"界面层"的限制，不是安全边界 —— 管理员权限下
    TerminateProcess 依然可以结束进程。 */
-static inline void DisableMaximize(void) { SYS0(SYS_S(SYS_DISABLE_MAXIMIZE)); }
-static inline void DisableMinimize(void) { SYS0(SYS_S(SYS_DISABLE_MINIMIZE)); }
-static inline void DisableClose(void)    { SYS0(SYS_S(SYS_DISABLE_CLOSE)); }
+/* 参数是窗口句柄（只能用自己进程的窗口）*/
+static inline int DisableMaximize(int hWnd) { u64 r; SYS_RET1(SYS_S(SYS_DISABLE_MAXIMIZE), hWnd, r); return (int)r; }
+static inline int DisableMinimize(int hWnd) { u64 r; SYS_RET1(SYS_S(SYS_DISABLE_MINIMIZE), hWnd, r); return (int)r; }
+static inline int DisableClose(int hWnd)    { u64 r; SYS_RET1(SYS_S(SYS_DISABLE_CLOSE),    hWnd, r); return (int)r; }
 /* ── 进程句柄 vs 进程 ID（Win32 语义）──
    GetCurrentProcess()   → 进程**句柄**（句柄表下标），给 TerminateProcess 这类 API 用
    GetCurrentProcessID() → 进程 **ID**（PID，4 字节编号）
    句柄可复用、PID 不复用——两个不同的命名空间。 */
-static inline int GetCurrentProcess(void) {
-    u64 r; SYS_RET0(SYS_S(SYS_GET_CURRENT_PROCESS), r); return (int)r;
+static inline u64 GetCurrentProcess(void) {
+    u64 r; SYS_RET0(SYS_S(SYS_GET_CURRENT_PROCESS), r); return (u64)r;
 }
 static inline pid_t GetCurrentProcessID(void) {
     u64 r; SYS_RET0(SYS_S(SYS_GET_CURRENT_PROC_ID), r); return (pid_t)r;

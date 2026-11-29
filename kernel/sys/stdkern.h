@@ -31,6 +31,17 @@
 #include "desk/sched.h"
 #include "types.h"
 
-//systemcalls声明
-int ExitProcess(u32 code);
-int disable(u32 num);
+/* ── sys/systemcalls.h 里的内核侧实现（k_ 前缀）──
+   不能和 WinDOS.h 的用户态 API 同名：那些是 static inline void/int，
+   参数相同、只有返回类型不同 → C++ 不允许这种重载。 */
+int ep(u32 code);                        /* ExitProcess */
+int dis(u32 num, u64 vh);
+u64 terp(u64 hProcess, u32 a1);          /* TerminateProcess      */
+u64 gcp(void);                           /* GetCurrentProcess     */
+u64 gpid(void);
+u64 getTicC(void);
+int slp(u32 ms);
+int getDTReso(u32 *w, u32 *h);
+int DbgPrt(const char *s);
+
+

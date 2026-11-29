@@ -601,9 +601,7 @@ extern "C" void __attribute__((noreturn)) back_to_kernel(void) {
     __builtin_unreachable();
 }
 
-/* 内核侧实现（定义在文件末尾的 sys/systemcalls.h 里）*/
-int k_exit_process(u32 code);
-int k_disable(u32 num);
+/* 内核侧实现的声明在 sys/stdkern.h 里（ep/dis/terp/gcp/...）*/
 
 extern "C" u64 syscall_dispatch(void) {
     /* RAX 是调用号（它没被 C 破坏——C 不知道 RAX 有意义，但为稳妥也存了）；
@@ -613,47 +611,35 @@ extern "C" u64 syscall_dispatch(void) {
     u64 a4 = g_sys_arg3, a5 = g_sys_arg4, a6 = g_sys_arg5;
     (void)a6;
     if (num == 2) {
-        return k_exit_process((u32)a1);
+        return ep((u32)a1);
     }
     if (num >= 3 && num <= 5) {
-        return k_disable((u32)num);
+        return dis((u32)num, (u64)a1);   /* a1 = 窗口句柄 */
     }
 
     /* 6 = TerminateProcess(pid)：当前只有一个"进程"，pid 忽略。
        ⚠️ 现有实现只强制销毁窗口（无视 DisableClose）；真正的进程终止要等调度器。*/
     if (num == 6) {
-        return TerminateProcess(a1, (u32)a2);   /* hProcess, code */
+        return terp(a1, (u32)a2);   /* hProcess, code */
     }
     /* 7 = GetCurrentProcess() → 进程**句柄**（表下标；-1 = 无）*/
     if (num == 7) {
-        if (g_in_user) return (u64)(long long)g_user_handle;
-        pid_t p = sched_current_pid();
-        return (u64)(long long)(p ? pid_to_handle(p) : -1);
+        return gcp();
     }
-    /* 18 = GetCurrentProcessID() → 进程 **ID**（PID）*/
-    if (num == 18) return (u64)(g_in_user ? g_user_pid : sched_current_pid());
+
     /* 8 = GetTickCount() → 毫秒（PIT 100Hz，1 tick = 10ms） */
-    if (num == 8) return (u64)g_ticks * 10ull;
+    if (num == 8) return getTicC();
     /* 9 = Sleep(ms)：开中断停机等时钟推进（Ring3 不许 hlt，内核代劳） */
     if (num == 9) {
-        u32 target = (u32)g_ticks + ((u32)a1 + 9) / 10;
-        while ((u32)g_ticks < target) __asm__ volatile("sti; hlt; cli");
-        return 0;
+        return slp(a1);
     }
     /* 10 = GetDesktopResolution(w*, h*) */
     if (num == 10) {
-        if (!user_ptr_ok(a1)) return api_bad_ptr("GetDesktopResolution w", a1);
-        if (!user_ptr_ok(a2)) return api_bad_ptr("GetDesktopResolution h", a2);
-        *(u32 *)a1 = (u32)g_hr2;
-        *(u32 *)a2 = (u32)g_vr2;
-        return 0;
+        return getDTReso((u32 *)a1, (u32 *)a2);
     }
     /* 11 = DebugPrint(s) → 串口/日志 */
     if (num == 11) {
-        if (!user_ptr_ok(a1)) return api_bad_ptr("DebugPrint", a1);
-        out_file_str((char *)a1);
-        out_file_str("\n");
-        return 0;
+        return DbgPrt((const char *)a1);
     }
     /* 12 = FatalError(s) → 用户程序自爆走内核 BSOD（指针先校验） */
     if (num == 12) {
@@ -756,6 +742,8 @@ extern "C" u64 syscall_dispatch(void) {
         }
         return (u64)(long long)best;
     }
+    /* 18 = GetCurrentProcessID() → 进程 **ID**（PID）*/
+    if (num == 18) return gpid();
     /* 未实现 API：调用号 0xFFFFFFFF（NaN）→ 直接返回 -1，不区分是谁 */
     if (num == 0xFFFFFFFFu) return (u64)-1;
     if (num == 1) {
@@ -1349,16 +1337,16 @@ extern "C" __attribute__((section(".text.start"))) void _start(BootInfo *info) {
                             if (big && rdb) {
                                 for (u32 i = 0; i < 20000; i++) big[i] = (u8)(i * 7 + 3);
                                 int wbig = exfat_write_file("BIG.TXT", big, 20000);
-                                struct EXFAT_FILE_INFO fb = {};
-                                int fok = (exfat_find(get_root_dir_cluster("KERNEL"), "BIG.TXT", &fb) == 0);
-                                int rbig = fok ? exfat_read_ex(&fb, rdb) : -9;
+                                struct EXFAT_FILE_INFO fi = {};
+                                int fok = (exfat_find(get_root_dir_cluster("KERNEL"), "BIG.TXT", &fi) == 0);
+                                int rbig = fok ? exfat_read_ex(&fi, rdb) : -9;
                                 int same = 0;
-                                if (rbig == 0 && fb.data_len == 20000) {
+                                if (rbig == 0 && fi.data_len == 20000) {
                                     same = 1;
                                     for (u32 i = 0; i < 20000; i++) if (rdb[i] != big[i]) { same = 0; break; }
                                 }
                                 ksprintf(ndbg, "[KERNEL/FS] BIG w=%d find=%d len=%d r=%d same=%d nf=%d\n",
-                                         wbig, fok, (u32)fb.data_len, rbig, same, (u32)fb.no_fat_chain);
+                                         wbig, fok, (u32)fi.data_len, rbig, same, (u32)fi.no_fat_chain);
                                 out_file_str(ndbg);
 
                                 int wov = exfat_write_file("BIG.TXT", big, 100);

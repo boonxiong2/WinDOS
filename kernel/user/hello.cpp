@@ -35,9 +35,9 @@ extern "C" void user_main(void) {
     /* 窗口按钮软限制演示：三个 API 各调一次（syscall 3/4/5）*/
     int h0 = CreateWindow(200, 120, 500, 300, "Example");   /* 存句柄，改名要用 */
     Sleep(3000);
-    DisableMaximize();
-    DisableMinimize();
-    DisableClose();
+    DisableMaximize(h0);      /* 参数是窗口句柄——只能用自己进程的窗口 */
+    DisableMinimize(h0);
+    DisableClose(h0);
     Sleep(3000);
     RenameWindow(h0, "Renamed");                   /* 用句柄改名（GetCurrentWindow 已移除）*/
     Sleep(3000);                                   /* 留 3 秒看清楚标题变了 */

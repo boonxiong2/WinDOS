@@ -56,4 +56,4 @@ int  exfat_read_file(u32 first_cluster, u64 size, u8 *buf);
 int  exfat_read_ex(const struct EXFAT_FILE_INFO *fi, u8 *buf);   /* 按条目读（支持 NoFatChain 连续簇）*/
 int  exfat_delete_file(const char *fname);                       /* 删除（条目置 0xE5 + 释放簇）*/
 int  exfat_write_file(const char *fname, const u8 *data, u64 size);  /* 写（内存盘测试版） */
-u32 get_root_dir_cluster(char module[]); // 看我干嘛？看函数名字！
+u32 get_root_dir_cluster(const char *module); // 看我干嘛？看函数名字！

@@ -517,7 +517,7 @@ int exfat_init(void)
     g_ok = 1;
     return 0;
 }
-u32 get_root_dir_cluster(char module[]) {
+u32 get_root_dir_cluster(const char *module) {
     out_file_str("[EXFAT/API CALL] API call from ");
     out_file_str(module);
     out_file_str("\n");
