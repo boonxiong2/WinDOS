@@ -17,3 +17,4 @@ disks/
 kernel/build_info.h
 src/main.rs.c
 qemu_err.log
+*.ppm
